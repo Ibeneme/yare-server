@@ -21,7 +21,6 @@ const getStudentEmailTemplate = require("../templates/studentWelcomeEmail");
 const otpEmail = require("../templates/otpEmail");
 const Subject = require("../models/Subject");
 
-
 // Self, an admin, a parent (for their own ward) or the ward's teacher may touch a profile.
 const canAccessProfile = async (req, res, next) => {
   try {
@@ -29,17 +28,24 @@ const canAccessProfile = async (req, res, next) => {
     const caller = req.user;
     if (caller.userType === "admin") return next();
     const target = userType === "superadmin" ? "admin" : userType;
-    if (String(caller.id) === String(id) && caller.userType === target) return next();
+    if (String(caller.id) === String(id) && caller.userType === target)
+      return next();
     if (caller.userType === "parent" && target === "student") {
       const ward = await Student.findById(id).select("parentId");
       if (ward && String(ward.parentId) === String(caller.id)) return next();
     }
-    if (caller.userType === "teacher" && ["student", "parent"].includes(target) && req.method === "GET") {
+    if (
+      caller.userType === "teacher" &&
+      ["student", "parent"].includes(target) &&
+      req.method === "GET"
+    ) {
       return next();
     }
     return res.status(403).json({ success: false, message: "Not allowed" });
   } catch (e) {
-    return res.status(500).json({ success: false, message: "Authorization check failed" });
+    return res
+      .status(500)
+      .json({ success: false, message: "Authorization check failed" });
   }
 };
 
@@ -129,7 +135,7 @@ router.post("/register-parent", async (req, res) => {
     await Otp.findOneAndUpdate(
       { email },
       { otp: otp, createdAt: new Date() },
-      { upsert: true, new: true }
+      { upsert: true, new: true },
     );
 
     // === SEND OTP EMAIL ===
@@ -138,7 +144,7 @@ router.post("/register-parent", async (req, res) => {
     await sendEmail(
       email,
       "Your Yare OTP – Complete Registration",
-      otpEmail({ displayName, isNewParent, otp }) // <-- FIX HERE
+      otpEmail({ displayName, isNewParent, otp }), // <-- FIX HERE
     );
 
     console.log(`OTP sent to: ${email} (${isNewParent ? "New" : "Existing"})`);
@@ -161,17 +167,36 @@ router.post("/signup/student", async (req, res) => {
   try {
     const { firstName, lastName, email, password, gradeId } = req.body;
     if (!firstName || !lastName || !email || !password) {
-      return res.status(400).json({ success: false, message: "firstName, lastName, email and password are required" });
+      return res
+        .status(400)
+        .json({
+          success: false,
+          message: "firstName, lastName, email and password are required",
+        });
     }
     if (String(password).length < 8) {
-      return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
+      return res
+        .status(400)
+        .json({
+          success: false,
+          message: "Password must be at least 8 characters",
+        });
     }
     const normalized = String(email).toLowerCase().trim();
     if (await Student.findOne({ email: normalized })) {
-      return res.status(409).json({ success: false, message: "An account with this email already exists" });
+      return res
+        .status(409)
+        .json({
+          success: false,
+          message: "An account with this email already exists",
+        });
     }
     const student = await Student.create({
-      firstName, lastName, email: normalized, password, gradeId: gradeId || null,
+      firstName,
+      lastName,
+      email: normalized,
+      password,
+      gradeId: gradeId || null,
     });
     return res.status(201).json({
       success: true,
@@ -283,14 +308,14 @@ router.post("/register-students", async (req, res) => {
         parentEmail: parent.email,
         parentPassword: parentPasswordToSend,
         children: studentCredentials,
-      })
+      }),
     );
 
     for (const cred of studentCredentials) {
       await sendEmail(
         cred.email,
         "Your Yare Student Account – Login Details",
-        getStudentEmailTemplate(cred)
+        getStudentEmailTemplate(cred),
       );
     }
 
@@ -376,7 +401,7 @@ router.post("/register-students-array", async (req, res) => {
       parentId: parent._id,
     }).lean();
     const existingEmails = new Set(
-      existingStudents.map((s) => s.email.toLowerCase())
+      existingStudents.map((s) => s.email.toLowerCase()),
     );
 
     // ------------------------
@@ -440,21 +465,21 @@ router.post("/register-students-array", async (req, res) => {
         parentEmail: parent.email,
         parentPassword: parentPasswordToSend,
         children: newStudentCredentials,
-      })
+      }),
     );
 
     for (const cred of newStudentCredentials) {
       await sendEmail(
         cred.email,
         "Your Yare Student Account – Login Details",
-        getStudentEmailTemplate(cred)
+        getStudentEmailTemplate(cred),
       );
     }
 
     console.log(
       "Registration complete –",
       parent.children.length,
-      "total students linked"
+      "total students linked",
     );
 
     // ------------------------
@@ -578,7 +603,8 @@ router.post("/create", authMiddleware, async (req, res) => {
   if (resolved.label === "Admin") {
     return res.status(403).json({
       success: false,
-      message: "Admins are created by the Super Admin via /api/super-admin/admins",
+      message:
+        "Admins are created by the Super Admin via /api/super-admin/admins",
     });
   }
   if (resolved.label === "Teacher" && !isAdminCaller) {
@@ -587,7 +613,8 @@ router.post("/create", authMiddleware, async (req, res) => {
       .json({ success: false, message: "Only admins can create teachers" });
   }
   if (resolved.label === "Student") {
-    const ownsWard = caller.userType === "parent" && String(caller.id) === String(parentId);
+    const ownsWard =
+      caller.userType === "parent" && String(caller.id) === String(parentId);
     if (!isAdminCaller && !ownsWard) {
       return res.status(403).json({
         success: false,
@@ -598,7 +625,10 @@ router.post("/create", authMiddleware, async (req, res) => {
   if (resolved.label === "Parent" && !isAdminCaller) {
     return res
       .status(403)
-      .json({ success: false, message: "Parents sign up via /api/users/register-parent" });
+      .json({
+        success: false,
+        message: "Parents sign up via /api/users/register-parent",
+      });
   }
 
   try {
@@ -613,13 +643,36 @@ router.post("/create", authMiddleware, async (req, res) => {
     };
     delete userData.role;
     delete userData.userType;
-    if (resolved.label !== "Course") userData.userType = resolved.label.toLowerCase();
+    if (resolved.label !== "Course")
+      userData.userType = resolved.label.toLowerCase();
+
+    // Grade is optional when creating a teacher
+    if (resolved.label === "Teacher") {
+      if (userData.gradeId === "" || userData.gradeId === undefined)
+        delete userData.gradeId;
+      if (userData.gradeLevel === "" || userData.gradeLevel === undefined)
+        delete userData.gradeLevel;
+      if (Array.isArray(userData.grades)) {
+        userData.grades = userData.grades.filter(Boolean);
+        if (!userData.grades.length) delete userData.grades;
+      } else if (userData.grades === "" || userData.grades === undefined) {
+        delete userData.grades;
+      }
+      if (Array.isArray(userData.gradeIds)) {
+        userData.gradeIds = userData.gradeIds.filter(Boolean);
+        if (!userData.gradeIds.length) delete userData.gradeIds;
+      } else if (userData.gradeIds === "" || userData.gradeIds === undefined) {
+        delete userData.gradeIds;
+      }
+    }
 
     if (resolved.label === "Student") userData.parentId = parentId;
 
     const newUser = await resolved.model.create(userData);
     if (resolved.label === "Student" && parentId) {
-      await Parent.findByIdAndUpdate(parentId, { $addToSet: { children: newUser._id } });
+      await Parent.findByIdAndUpdate(parentId, {
+        $addToSet: { children: newUser._id },
+      });
     }
 
     // Send account details (including generated password) via email
@@ -669,7 +722,7 @@ router.post("/create", authMiddleware, async (req, res) => {
           This is an automated message. Please do not reply directly to this email.
         </p>
       </div>
-      `
+      `,
     );
     console.log("8. Account details email sent to:", email);
 
@@ -880,78 +933,107 @@ router.get(
   },
 );
 // === UPDATE USER ===
-router.put("/update/:userType/:id", authMiddleware, canAccessProfile, async (req, res) => {
-  const { userType, id } = req.params;
-  console.log("UPDATE START:", { userType, id, body: req.body });
+router.put(
+  "/update/:userType/:id",
+  authMiddleware,
+  canAccessProfile,
+  async (req, res) => {
+    const { userType, id } = req.params;
+    console.log("UPDATE START:", { userType, id, body: req.body });
 
-  const actualType = userType === "superadmin" ? "admin" : userType;
-  console.log("RESOLVED TYPE:", actualType);
+    const actualType = userType === "superadmin" ? "admin" : userType;
+    console.log("RESOLVED TYPE:", actualType);
 
-  const resolved = getModelByUserType(actualType);
-  console.log("MODEL RESOLVED:", resolved?.label);
+    const resolved = getModelByUserType(actualType);
+    console.log("MODEL RESOLVED:", resolved?.label);
 
-  if (!resolved) {
-    console.log("INVALID USER TYPE:", userType);
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid user type" });
-  }
-
-  try {
-    let update = { ...req.body };
-    // Never let a profile update change credentials, role or ownership fields.
-    const PROTECTED = ["password", "userType", "role", "superadmin", "email", "_id",
-      "isSuspended", "isDeleted", "reports", "reported", "isVerified", "isPaid",
-      "isPay", "isSubscribed", "lessonFeeId", "parentId", "children"];
-    const callerIsAdmin = req.user.userType === "admin";
-    PROTECTED.forEach((k) => {
-      if (k === "isSuspended" && callerIsAdmin) return;
-      delete update[k];
-    });
-
-    if (Array.isArray(req.body.skills)) {
-      update.skills = req.body.skills;
-      console.log("SKILLS UPDATED:", update.skills);
-    }
-
-    if (Array.isArray(req.body.languages)) {
-      update.languages = req.body.languages;
-      console.log("LANGUAGES UPDATED:", update.languages);
-    }
-
-    const updated = await resolved.model.findByIdAndUpdate(id, update, {
-      new: true,
-      runValidators: true,
-    });
-
-    if (!updated) {
-      console.log(`${resolved.label} NOT FOUND WITH ID:`, id);
+    if (!resolved) {
+      console.log("INVALID USER TYPE:", userType);
       return res
-        .status(404)
-        .json({ success: false, message: `${resolved.label} not found` });
+        .status(400)
+        .json({ success: false, message: "Invalid user type" });
     }
 
-    console.log("UPDATE SUCCESSFUL FOR ID:", id);
-    return res
-      .status(200)
-      .json({ success: true, message: "Updated", data: { ...updated.toObject(), password: undefined } });
-  } catch (error) {
-    console.error("UPDATE ERROR:", error);
-
-    if (error.name === "ValidationError") {
-      console.log("VALIDATION ERROR DETAILS:", error.errors);
-      return res.status(400).json({
-        success: false,
-        message: "Validation error",
-        details: error.errors,
+    try {
+      let update = { ...req.body };
+      // Never let a profile update change credentials, role or ownership fields.
+      const PROTECTED = [
+        "password",
+        "userType",
+        "role",
+        "superadmin",
+        "email",
+        "_id",
+        "isSuspended",
+        "isDeleted",
+        "reports",
+        "reported",
+        "isVerified",
+        "isPaid",
+        "isPay",
+        "isSubscribed",
+        "lessonFeeId",
+        "parentId",
+        "children",
+      ];
+      const callerIsAdmin = req.user.userType === "admin";
+      PROTECTED.forEach((k) => {
+        if (k === "isSuspended" && callerIsAdmin) return;
+        delete update[k];
       });
-    }
 
-    return res
-      .status(500)
-      .json({ success: false, message: "Update failed", error: error.message });
-  }
-});
+      if (Array.isArray(req.body.skills)) {
+        update.skills = req.body.skills;
+        console.log("SKILLS UPDATED:", update.skills);
+      }
+
+      if (Array.isArray(req.body.languages)) {
+        update.languages = req.body.languages;
+        console.log("LANGUAGES UPDATED:", update.languages);
+      }
+
+      const updated = await resolved.model.findByIdAndUpdate(id, update, {
+        new: true,
+        runValidators: true,
+      });
+
+      if (!updated) {
+        console.log(`${resolved.label} NOT FOUND WITH ID:`, id);
+        return res
+          .status(404)
+          .json({ success: false, message: `${resolved.label} not found` });
+      }
+
+      console.log("UPDATE SUCCESSFUL FOR ID:", id);
+      return res
+        .status(200)
+        .json({
+          success: true,
+          message: "Updated",
+          data: { ...updated.toObject(), password: undefined },
+        });
+    } catch (error) {
+      console.error("UPDATE ERROR:", error);
+
+      if (error.name === "ValidationError") {
+        console.log("VALIDATION ERROR DETAILS:", error.errors);
+        return res.status(400).json({
+          success: false,
+          message: "Validation error",
+          details: error.errors,
+        });
+      }
+
+      return res
+        .status(500)
+        .json({
+          success: false,
+          message: "Update failed",
+          error: error.message,
+        });
+    }
+  },
+);
 
 router.post("/forgot-password", async (req, res) => {
   const { userType, email } = req.body;
@@ -972,7 +1054,7 @@ router.post("/forgot-password", async (req, res) => {
     await Otp.findOneAndUpdate(
       { email },
       { otp, createdAt: new Date() },
-      { upsert: true }
+      { upsert: true },
     );
 
     await sendEmail(
@@ -982,7 +1064,7 @@ router.post("/forgot-password", async (req, res) => {
         displayName: user?.firstName || user?.name,
         isNewParent: false,
         otp,
-      })
+      }),
     );
 
     return res.status(200).json({ success: true, message: "OTP sent" });
@@ -1013,7 +1095,7 @@ router.post("/resend-otp", async (req, res) => {
     await Otp.findOneAndUpdate(
       { email },
       { otp, createdAt: new Date() },
-      { upsert: true }
+      { upsert: true },
     );
 
     await sendEmail(
@@ -1023,7 +1105,7 @@ router.post("/resend-otp", async (req, res) => {
         displayName: user?.firstName || user?.name,
         isNewParent: false,
         otp,
-      })
+      }),
     );
 
     return res.status(200).json({ success: true, message: "OTP resent" });
@@ -1104,22 +1186,28 @@ router.post("/reset-password", async (req, res) => {
   }
 });
 
-
 // === VERIFY TOKEN ROUTE ===
 router.get("/verify-token", authMiddleware, async (req, res) => {
   try {
     // authMiddleware already validates the token and attaches req.user
     const resolved = getModelByUserType(req.user.userType);
-    
+
     if (!resolved) {
-      return res.status(400).json({ success: false, message: "Invalid user type in token" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid user type in token" });
     }
 
     // Optional: Fetch the latest user details from the DB if you want fresh data on load
-    const user = await resolved.model.findById(req.user.id).select("-password -__v").lean();
-    
+    const user = await resolved.model
+      .findById(req.user.id)
+      .select("-password -__v")
+      .lean();
+
     if (!user) {
-      return res.status(404).json({ success: false, message: "User no longer exists" });
+      return res
+        .status(404)
+        .json({ success: false, message: "User no longer exists" });
     }
 
     return res.status(200).json({
@@ -1132,9 +1220,13 @@ router.get("/verify-token", authMiddleware, async (req, res) => {
     });
   } catch (error) {
     console.error("Verify token error:", error);
-    return res.status(500).json({ success: false, message: "Server error during token verification" });
+    return res
+      .status(500)
+      .json({
+        success: false,
+        message: "Server error during token verification",
+      });
   }
 });
-
 
 module.exports = router;
