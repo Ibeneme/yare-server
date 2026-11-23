@@ -9,18 +9,34 @@ const studentWelcomeEmail = require("../templates/studentWelcomeEmail");
 
 const bad = (m, s = 400) => Object.assign(new Error(m), { status: s });
 const SAFE = "-password -reports";
+const POPULATE_WARD = [
+  { path: "gradeId", select: "title" },
+  { path: "subjects", select: "name code" },
+];
 
 /** Every subject chosen must belong to the ward's grade. */
 const validateEnrollment = async (gradeId, subjectIds = []) => {
   if (gradeId) {
-    if (!mongoose.Types.ObjectId.isValid(gradeId) || !(await Grade.exists({ _id: gradeId }))) {
+    if (
+      !mongoose.Types.ObjectId.isValid(gradeId) ||
+      !(await Grade.exists({ _id: gradeId }))
+    ) {
       throw bad("Grade not found", 404);
     }
   }
   if (subjectIds.length) {
-    const found = await Subject.find({ _id: { $in: subjectIds }, isActive: true }).select("gradeLevel").lean();
-    if (found.length !== subjectIds.length) throw bad("One or more subjects do not exist");
-    if (gradeId && found.some((s) => !s.gradeLevel.map(String).includes(String(gradeId)))) {
+    const found = await Subject.find({
+      _id: { $in: subjectIds },
+      isActive: true,
+    })
+      .select("gradeLevel")
+      .lean();
+    if (found.length !== subjectIds.length)
+      throw bad("One or more subjects do not exist");
+    if (
+      gradeId &&
+      found.some((s) => !s.gradeLevel.map(String).includes(String(gradeId)))
+    ) {
       throw bad("Every subject must be offered in the ward's grade");
     }
   }
@@ -32,26 +48,54 @@ const syncSubjectChildren = async (studentId, before = [], after = []) => {
   const removed = b.filter((x) => !a.includes(x));
   const added = a.filter((x) => !b.includes(x));
   await Promise.all([
-    removed.length && Subject.updateMany({ _id: { $in: removed } }, { $pull: { children: studentId } }),
-    added.length && Subject.updateMany({ _id: { $in: added } }, { $addToSet: { children: studentId } }),
+    removed.length &&
+      Subject.updateMany(
+        { _id: { $in: removed } },
+        { $pull: { children: studentId } },
+      ),
+    added.length &&
+      Subject.updateMany(
+        { _id: { $in: added } },
+        { $addToSet: { children: studentId } },
+      ),
   ]);
 };
 
 const listWards = async (req, res) => {
   const data = await Student.find({ parentId: req.user.id })
     .select(SAFE)
-    .populate("gradeId", "title")
-    .populate("subjects", "name code")
+    .populate(POPULATE_WARD)
     .lean();
   res.json({ success: true, data });
 };
 
 const addWard = async (req, res) => {
-  const { firstName, lastName, email, gradeId, subjectIds = [] } = req.body;
-  if (!firstName || !lastName || !email) throw bad("firstName, lastName and email are required");
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const {
+    firstName,
+    lastName,
+    email,
+    password: rawPassword,
+    gradeId,
+    subjectIds = [],
+  } = body;
+  if (!firstName || !lastName || !email)
+    throw bad("firstName, lastName and email are required");
   await validateEnrollment(gradeId, subjectIds);
 
-  const password = crypto.randomBytes(6).toString("base64url");
+  const hasProvidedPassword =
+    typeof rawPassword === "string" && rawPassword.trim().length > 0;
+  if (
+    rawPassword !== undefined &&
+    rawPassword !== null &&
+    !hasProvidedPassword
+  ) {
+    throw bad("Password cannot be blank");
+  }
+
+  const password = hasProvidedPassword
+    ? rawPassword
+    : crypto.randomBytes(6).toString("base64url");
   const ward = await Student.create({
     firstName,
     lastName,
@@ -61,35 +105,62 @@ const addWard = async (req, res) => {
     gradeId: gradeId || null,
     subjects: subjectIds,
   });
-  await Parent.findByIdAndUpdate(req.user.id, { $addToSet: { children: ward._id } });
-  if (gradeId) await Grade.findByIdAndUpdate(gradeId, { $addToSet: { studentIds: String(ward._id) } });
+  await Parent.findByIdAndUpdate(req.user.id, {
+    $addToSet: { children: ward._id },
+  });
+  if (gradeId)
+    await Grade.findByIdAndUpdate(gradeId, {
+      $addToSet: { studentIds: String(ward._id) },
+    });
   await syncSubjectChildren(ward._id, [], subjectIds);
 
-  sendEmail(ward.email, "Welcome to Yare", studentWelcomeEmail({ firstName, email: ward.email, password })).catch((e) =>
-    console.error("ward welcome email failed:", e.message)
-  );
-  const out = await Student.findById(ward._id).select(SAFE).lean();
+  sendEmail(
+    ward.email,
+    "Welcome to Yare",
+    studentWelcomeEmail({ firstName, email: ward.email, password }),
+  ).catch((e) => console.error("ward welcome email failed:", e.message));
+  const out = await Student.findById(ward._id)
+    .select(SAFE)
+    .populate(POPULATE_WARD)
+    .lean();
   res.status(201).json({ success: true, data: out });
 };
 
 const ownWard = async (req) => {
-  const ward = await Student.findOne({ _id: req.params.id, parentId: req.user.id });
+  const ward = await Student.findOne({
+    _id: req.params.id,
+    parentId: req.user.id,
+  });
   if (!ward) throw bad("Ward not found", 404);
   return ward;
 };
 
 /** Parent edits profile, grade and subject enrollment of one of their wards. */
 const updateWard = async (req, res) => {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  if (!Object.keys(body).length) {
+    throw bad("Request body is required");
+  }
+
   const ward = await ownWard(req);
-  const { firstName, lastName, gradeId, subjectIds } = req.body;
+  const { firstName, lastName, gradeId, subjectIds } = body;
 
   const nextGrade = gradeId !== undefined ? gradeId || null : ward.gradeId;
   const nextSubjects = subjectIds !== undefined ? subjectIds : ward.subjects;
   await validateEnrollment(nextGrade, nextSubjects);
 
-  if (gradeId !== undefined && String(ward.gradeId || "") !== String(nextGrade || "")) {
-    if (ward.gradeId) await Grade.findByIdAndUpdate(ward.gradeId, { $pull: { studentIds: String(ward._id) } });
-    if (nextGrade) await Grade.findByIdAndUpdate(nextGrade, { $addToSet: { studentIds: String(ward._id) } });
+  if (
+    gradeId !== undefined &&
+    String(ward.gradeId || "") !== String(nextGrade || "")
+  ) {
+    if (ward.gradeId)
+      await Grade.findByIdAndUpdate(ward.gradeId, {
+        $pull: { studentIds: String(ward._id) },
+      });
+    if (nextGrade)
+      await Grade.findByIdAndUpdate(nextGrade, {
+        $addToSet: { studentIds: String(ward._id) },
+      });
     ward.gradeId = nextGrade;
   }
   if (subjectIds !== undefined) {
@@ -99,14 +170,23 @@ const updateWard = async (req, res) => {
   if (firstName) ward.firstName = firstName;
   if (lastName) ward.lastName = lastName;
   await ward.save();
-  res.json({ success: true, data: await Student.findById(ward._id).select(SAFE).lean() });
+  res.json({
+    success: true,
+    data: await Student.findById(ward._id)
+      .select(SAFE)
+      .populate(POPULATE_WARD)
+      .lean(),
+  });
 };
 
 const removeWard = async (req, res) => {
   const ward = await ownWard(req);
   await Promise.all([
     Parent.findByIdAndUpdate(req.user.id, { $pull: { children: ward._id } }),
-    ward.gradeId && Grade.findByIdAndUpdate(ward.gradeId, { $pull: { studentIds: String(ward._id) } }),
+    ward.gradeId &&
+      Grade.findByIdAndUpdate(ward.gradeId, {
+        $pull: { studentIds: String(ward._id) },
+      }),
     syncSubjectChildren(ward._id, ward.subjects, []),
   ]);
   await ward.deleteOne();

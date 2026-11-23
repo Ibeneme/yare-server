@@ -155,6 +155,11 @@ const ClassSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: "Teacher",
     },
+    teacherIds: {
+      type: [Schema.Types.ObjectId],
+      ref: "Teacher",
+      default: [],
+    },
     schedules: [ScheduleSchema],
     recordings: {
       type: [CallRecordingSchema],

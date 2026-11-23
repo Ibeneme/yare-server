@@ -14,6 +14,234 @@ const Grade = require("../models/Grade");
 const createAndSendNotification = require("../services/notification.service");
 
 const StudentGroup = mongoose.models.StudentGroup || null;
+const Admin = mongoose.models.Admin || null;
+
+// Mongo filter that excludes soft-deleted user documents
+const notDeletedFilter = () => ({
+  $and: [
+    { isDeleted: { $ne: true } },
+    { deleted: { $ne: true } },
+    {
+      $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
+    },
+  ],
+});
+
+const isDocDeleted = (doc) => {
+  if (!doc) return true;
+  return (
+    doc.isDeleted === true || doc.deleted === true || Boolean(doc.deletedAt)
+  );
+};
+
+// Safely extract a string ID from an ObjectId, string, or populated document/object
+const extractIdString = (entry) => {
+  if (!entry) return "";
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    return trimmed === "[object Object]" ? "" : trimmed;
+  }
+  if (typeof entry === "object") {
+    if (typeof entry.toHexString === "function") {
+      return entry.toHexString();
+    }
+    if (entry._id !== undefined && entry._id !== null) {
+      return extractIdString(entry._id);
+    }
+    if (entry.id !== undefined && entry.id !== null) {
+      return extractIdString(entry.id);
+    }
+    return "";
+  }
+  const str = String(entry).trim();
+  return str === "[object Object]" ? "" : str;
+};
+
+const isValidObjectId = (id) =>
+  typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
+
+const normalizeIds = (input) => {
+  const arr = Array.isArray(input) ? input : input ? [input] : [];
+  return [
+    ...new Set(
+      arr.map((id) => extractIdString(id)).filter((id) => isValidObjectId(id)),
+    ),
+  ];
+};
+
+const extractTeacherIds = (body = {}) => {
+  const rawList = Array.isArray(body.teacherIds)
+    ? body.teacherIds
+    : Array.isArray(body.teachers)
+      ? body.teachers
+      : body.teacherId
+        ? [body.teacherId]
+        : [];
+
+  return normalizeIds(rawList.filter((item) => !isDocDeleted(item)));
+};
+
+const resolveAssignedTeachers = async (
+  body = {},
+  { activeSubjectTeachers = [], existingClass = null } = {},
+) => {
+  const hasExplicitTeacherInput =
+    body.teacherIds !== undefined ||
+    body.teachers !== undefined ||
+    body.teacherId !== undefined;
+
+  const requestedIds = extractTeacherIds(body);
+
+  if (requestedIds.length > 0) {
+    const validTeachers = await Teacher.find({
+      $and: [{ _id: { $in: requestedIds } }, notDeletedFilter()],
+    })
+      .select("_id firstName lastName email isDeleted deleted deletedAt")
+      .lean();
+
+    const validIds = validTeachers.map((t) => extractIdString(t._id));
+    return {
+      teacherIds: validIds,
+      primaryTeacherId: validIds[0] || null,
+      teachers: validTeachers,
+    };
+  }
+
+  // If caller explicitly sent an empty array/null on create or update, clear teachers
+  if (hasExplicitTeacherInput) {
+    return {
+      teacherIds: [],
+      primaryTeacherId: null,
+      teachers: [],
+    };
+  }
+
+  // On update, preserve existing assigned teachers unless explicitly changed
+  if (existingClass) {
+    const existingIds = extractTeacherIds(existingClass);
+    if (existingIds.length > 0) {
+      const existingTeachers = await Teacher.find({
+        $and: [{ _id: { $in: existingIds } }, notDeletedFilter()],
+      })
+        .select("_id firstName lastName email isDeleted deleted deletedAt")
+        .lean();
+
+      const validIds = existingTeachers.map((t) => extractIdString(t._id));
+      return {
+        teacherIds: validIds,
+        primaryTeacherId: validIds[0] || null,
+        teachers: existingTeachers,
+      };
+    }
+
+    const fallbackExistingTeacherId = extractIdString(existingClass.teacherId);
+    if (isValidObjectId(fallbackExistingTeacherId)) {
+      const singleTeacher = await Teacher.findOne({
+        $and: [{ _id: fallbackExistingTeacherId }, notDeletedFilter()],
+      })
+        .select("_id firstName lastName email isDeleted deleted deletedAt")
+        .lean();
+
+      if (singleTeacher) {
+        const idStr = extractIdString(singleTeacher._id);
+        return {
+          teacherIds: [idStr],
+          primaryTeacherId: idStr,
+          teachers: [singleTeacher],
+        };
+      }
+    }
+
+    return {
+      teacherIds: [],
+      primaryTeacherId: null,
+      teachers: [],
+    };
+  }
+
+  // Default fallback on create: active teachers on the subject
+  const fallbackTeachers = (activeSubjectTeachers || []).filter(
+    (t) => !isDocDeleted(t),
+  );
+  const fallbackIds = fallbackTeachers.map((t) => extractIdString(t._id));
+
+  return {
+    teacherIds: fallbackIds,
+    primaryTeacherId: fallbackIds[0] || null,
+    teachers: fallbackTeachers,
+  };
+};
+
+const getUniqueActiveTeachers = (classData = {}) => {
+  const candidates = [
+    ...(Array.isArray(classData.teacherIds) ? classData.teacherIds : []),
+    ...(classData.teacherId ? [classData.teacherId] : []),
+  ];
+
+  const seen = new Set();
+  const result = [];
+
+  for (const teacher of candidates) {
+    if (!teacher || isDocDeleted(teacher)) continue;
+    const id = extractIdString(teacher._id || teacher);
+    if (!isValidObjectId(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(teacher);
+  }
+
+  return result;
+};
+
+const getModelForRole = (userType) => {
+  switch ((userType || "").toLowerCase()) {
+    case "student":
+      return Student;
+    case "parent":
+      return Parent;
+    case "teacher":
+      return Teacher;
+    case "admin":
+    case "superadmin":
+      return Admin;
+    default:
+      return null;
+  }
+};
+
+// Ensures the requesting user (student, parent, teacher, or admin) exists and is not deleted
+const checkRequestingUserStatus = async (userId, userType) => {
+  const cleanId = extractIdString(userId);
+  if (!isValidObjectId(cleanId)) {
+    return { ok: false, status: 400, message: "Invalid user ID" };
+  }
+
+  const Model = getModelForRole(userType);
+  if (!Model) {
+    if (["admin", "superadmin"].includes((userType || "").toLowerCase())) {
+      return { ok: true, user: null };
+    }
+    return { ok: false, status: 400, message: "Invalid userType" };
+  }
+
+  const doc = await Model.findById(cleanId).lean();
+  if (!doc) {
+    return {
+      ok: false,
+      status: 404,
+      message: `${userType || "User"} not found`,
+    };
+  }
+
+  if (isDocDeleted(doc)) {
+    return {
+      ok: false,
+      status: 403,
+      message: "This account has been deleted",
+    };
+  }
+
+  return { ok: true, user: doc };
+};
 
 // Checks a list of {startTime, endTime} slots against the current clock time.
 const checkTimeSlots = (timeSlots, currentTimeString) => {
@@ -229,51 +457,34 @@ const extractStudentIds = (body = {}) => {
     ? body.studentIds
     : Array.isArray(body.students)
       ? body.students
-      : [];
+      : body.studentId
+        ? [body.studentId]
+        : [];
 
-  const ids = rawList
-    .map((item) => {
-      if (!item) return null;
-      if (typeof item === "string") return item;
-      if (typeof item === "object") return item._id || item.id || null;
-      return null;
-    })
-    .filter(Boolean)
-    .map((id) => id.toString());
-
-  return [...new Set(ids)];
+  return normalizeIds(rawList.filter((item) => !isDocDeleted(item)));
 };
 
 const extractGroupIds = (body = {}) => {
   const rawList = Array.isArray(body.groupIds) ? body.groupIds : [];
-  const ids = rawList
-    .map((item) => {
-      if (!item) return null;
-      if (typeof item === "string") return item;
-      if (typeof item === "object") return item._id || item.id || null;
-      return null;
-    })
-    .filter(Boolean)
-    .map((id) => id.toString());
-
-  return [...new Set(ids)];
+  return normalizeIds(rawList);
 };
 
 const resolveStudentIdsFromGroups = async (groupIds = []) => {
-  if (!StudentGroup || !Array.isArray(groupIds) || groupIds.length === 0) {
+  const validGroupIds = normalizeIds(groupIds);
+  if (!StudentGroup || validGroupIds.length === 0) {
     return [];
   }
-  const groups = await StudentGroup.find({ _id: { $in: groupIds } })
+  const groups = await StudentGroup.find({ _id: { $in: validGroupIds } })
     .select("studentIds students children members")
     .lean();
 
   const ids = [];
   for (const g of groups) {
-    const bucket =
-      g.studentIds || g.students || g.children || g.members || [];
+    const bucket = g.studentIds || g.students || g.children || g.members || [];
     for (const item of bucket) {
-      const id = item && item._id ? item._id.toString() : item?.toString();
-      if (id) ids.push(id);
+      if (isDocDeleted(item)) continue;
+      const id = extractIdString(item);
+      if (isValidObjectId(id)) ids.push(id);
     }
   }
   return [...new Set(ids)];
@@ -286,20 +497,37 @@ const getEffectiveScope = (cls) => {
   if (cls?.audience === "grade") {
     return "general";
   }
-  const hasStudents = Array.isArray(cls?.studentIds) && cls.studentIds.length > 0;
+  const hasStudents =
+    Array.isArray(cls?.studentIds) && cls.studentIds.length > 0;
   const hasGroups = Array.isArray(cls?.groupIds) && cls.groupIds.length > 0;
-  if (cls?.audience === "students" || cls?.audience === "groups" || hasStudents || hasGroups) {
+  if (
+    cls?.audience === "students" ||
+    cls?.audience === "groups" ||
+    hasStudents ||
+    hasGroups
+  ) {
     return "specific";
   }
   return "general";
 };
 
-const resolveAudience = (body = {}, targetStudentIds = [], groupIds = [], existing = null) => {
-  if (body.scope === "general" || body.isGeneral === true || body.audience === "grade") {
+const resolveAudience = (
+  body = {},
+  targetStudentIds = [],
+  groupIds = [],
+  existing = null,
+) => {
+  if (
+    body.scope === "general" ||
+    body.isGeneral === true ||
+    body.audience === "grade"
+  ) {
     return "grade";
   }
   if (body.scope === "specific" || body.isGeneral === false) {
-    return groupIds.length > 0 && targetStudentIds.length === 0 ? "groups" : "students";
+    return groupIds.length > 0 && targetStudentIds.length === 0
+      ? "groups"
+      : "students";
   }
   if (body.audience === "groups" || body.audience === "students") {
     return body.audience;
@@ -316,6 +544,95 @@ const resolveAudience = (body = {}, targetStudentIds = [], groupIds = [], existi
   return "grade";
 };
 
+// Returns true only if a class has at least one active, non-deleted student
+const hasActiveStudentsInClass = async (cls = {}) => {
+  if (!cls) return false;
+
+  const explicitIds = extractStudentIds(cls);
+  const groupIds = extractGroupIds(cls);
+  const audience = resolveAudience(cls, explicitIds, groupIds, cls);
+
+  if (audience === "students") {
+    if (explicitIds.length === 0) return false;
+    const activeCount = await Student.countDocuments({
+      _id: { $in: explicitIds },
+      ...notDeletedFilter(),
+    });
+    return activeCount > 0;
+  }
+
+  if (audience === "groups") {
+    const groupStudentIds = await resolveStudentIdsFromGroups(groupIds);
+    const candidateIds = [...new Set([...explicitIds, ...groupStudentIds])];
+    if (candidateIds.length === 0) return false;
+    const activeCount = await Student.countDocuments({
+      _id: { $in: candidateIds },
+      ...notDeletedFilter(),
+    });
+    return activeCount > 0;
+  }
+
+  // audience === "grade"
+  if (explicitIds.length > 0) {
+    const activeCount = await Student.countDocuments({
+      _id: { $in: explicitIds },
+      ...notDeletedFilter(),
+    });
+    return activeCount > 0;
+  }
+
+  const clsGradeId = extractIdString(cls.gradeId);
+  if (!isValidObjectId(clsGradeId)) return false;
+
+  const gradeStudentCount = await Student.countDocuments({
+    $and: [
+      { $or: [{ gradeId: clsGradeId }, { gradeLevel: clsGradeId }] },
+      notDeletedFilter(),
+    ],
+  });
+  return gradeStudentCount > 0;
+};
+
+// Check whether a specific student (with gradeId) is actually in `cls`
+const isStudentInClass = async (cls = {}, student = {}) => {
+  if (!cls || !student || isDocDeleted(student)) return false;
+  const studentId = extractIdString(student._id || student);
+  if (!isValidObjectId(studentId)) return false;
+
+  const explicitIds = extractStudentIds(cls);
+  const groupIds = extractGroupIds(cls);
+  const audience = resolveAudience(cls, explicitIds, groupIds, cls);
+
+  if (audience === "students") {
+    return explicitIds.includes(studentId);
+  }
+
+  if (audience === "groups") {
+    if (explicitIds.includes(studentId)) return true;
+    const groupStudentIds = await resolveStudentIdsFromGroups(groupIds);
+    return groupStudentIds.includes(studentId);
+  }
+
+  // audience === "grade": matches explicit studentIds if set, otherwise matches student's grade
+  if (explicitIds.length > 0) {
+    return explicitIds.includes(studentId);
+  }
+
+  const clsGradeId = extractIdString(cls.gradeId);
+  const studentGradeId = extractIdString(student.gradeId);
+  const studentGradeLevels = Array.isArray(student.gradeLevel)
+    ? student.gradeLevel
+        .map((g) => extractIdString(g))
+        .filter((id) => isValidObjectId(id))
+    : [];
+
+  if (!clsGradeId) return false;
+  if (studentGradeId && studentGradeId === clsGradeId) return true;
+  if (studentGradeLevels.includes(clsGradeId)) return true;
+
+  return false;
+};
+
 const decodeOptionalAuthUser = (req) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -328,42 +645,222 @@ const decodeOptionalAuthUser = (req) => {
   }
 };
 
-// Fetch all students enrolled in a subject (via Student.subjects or Subject.children)
+// Adds students and/or teachers to classes linked to a given subjectId (optionally scoped by classId).
+const addUsersToSubjectClasses = async (
+  subjectId,
+  { studentIds = [], teacherIds = [], classId = null } = {},
+) => {
+  const cleanSubjectId = extractIdString(subjectId);
+  if (!isValidObjectId(cleanSubjectId)) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+
+  const normalizedStudents = normalizeIds(studentIds);
+  const normalizedTeachers = normalizeIds(teacherIds);
+  const cleanClassId = classId ? extractIdString(classId) : null;
+
+  if (normalizedStudents.length === 0 && normalizedTeachers.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+
+  const query =
+    cleanClassId && isValidObjectId(cleanClassId)
+      ? { _id: cleanClassId, subjectId: cleanSubjectId }
+      : { subjectId: cleanSubjectId };
+
+  const classesToUpdate = await Class.find(query)
+    .select("_id teacherId teacherIds")
+    .lean();
+  let modifiedCount = 0;
+
+  for (const cls of classesToUpdate) {
+    const updateDoc = {};
+    const addToSetOps = {};
+
+    if (normalizedStudents.length > 0) {
+      addToSetOps.studentIds = { $each: normalizedStudents };
+    }
+
+    if (normalizedTeachers.length > 0) {
+      addToSetOps.teacherIds = { $each: normalizedTeachers };
+      if (!cls.teacherId) {
+        updateDoc.$set = {
+          ...(updateDoc.$set || {}),
+          teacherId: normalizedTeachers[0],
+        };
+      }
+    }
+
+    if (Object.keys(addToSetOps).length > 0) {
+      updateDoc.$addToSet = addToSetOps;
+    }
+
+    if (Object.keys(updateDoc).length > 0) {
+      const result = await Class.updateOne({ _id: cls._id }, updateDoc);
+      if (result.modifiedCount > 0) {
+        modifiedCount += 1;
+      }
+    }
+  }
+
+  return {
+    matchedCount: classesToUpdate.length,
+    modifiedCount,
+  };
+};
+
+// Removes students and/or teachers from classes linked to a given subjectId (optionally scoped by classId).
+const removeUsersFromSubjectClasses = async (
+  subjectId,
+  { studentIds = [], teacherIds = [], classId = null } = {},
+) => {
+  const cleanSubjectId = extractIdString(subjectId);
+  if (!isValidObjectId(cleanSubjectId)) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+
+  const normalizedStudents = normalizeIds(studentIds);
+  const normalizedTeachers = normalizeIds(teacherIds);
+  const cleanClassId = classId ? extractIdString(classId) : null;
+
+  if (normalizedStudents.length === 0 && normalizedTeachers.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+
+  const pullOperations = {};
+  const orConditions = [];
+
+  if (normalizedStudents.length > 0) {
+    pullOperations.studentIds = { $in: normalizedStudents };
+    orConditions.push({ studentIds: { $in: normalizedStudents } });
+    orConditions.push({ studentId: { $in: normalizedStudents } });
+  }
+
+  if (normalizedTeachers.length > 0) {
+    pullOperations.teacherIds = { $in: normalizedTeachers };
+    orConditions.push({ teacherIds: { $in: normalizedTeachers } });
+    orConditions.push({ teacherId: { $in: normalizedTeachers } });
+  }
+
+  const baseFilter =
+    cleanClassId && isValidObjectId(cleanClassId)
+      ? { _id: cleanClassId, subjectId: cleanSubjectId }
+      : { subjectId: cleanSubjectId };
+
+  const classesToUpdate = await Class.find({
+    ...baseFilter,
+    $or: orConditions,
+  })
+    .select("_id studentId teacherId teacherIds")
+    .lean();
+
+  let modifiedCount = 0;
+
+  for (const cls of classesToUpdate) {
+    const updateDoc = {};
+
+    if (Object.keys(pullOperations).length > 0) {
+      updateDoc.$pull = pullOperations;
+    }
+
+    const unsetFields = {};
+    if (
+      normalizedStudents.length > 0 &&
+      cls.studentId &&
+      normalizedStudents.includes(extractIdString(cls.studentId))
+    ) {
+      unsetFields.studentId = "";
+    }
+
+    if (
+      normalizedTeachers.length > 0 &&
+      cls.teacherId &&
+      normalizedTeachers.includes(extractIdString(cls.teacherId))
+    ) {
+      const remainingTeacherIds = (cls.teacherIds || [])
+        .map((id) => extractIdString(id))
+        .filter((id) => !normalizedTeachers.includes(id));
+
+      if (remainingTeacherIds.length > 0) {
+        updateDoc.$set = {
+          ...(updateDoc.$set || {}),
+          teacherId: remainingTeacherIds[0],
+        };
+      } else {
+        unsetFields.teacherId = "";
+      }
+    }
+
+    if (Object.keys(unsetFields).length > 0) {
+      updateDoc.$unset = unsetFields;
+    }
+
+    if (Object.keys(updateDoc).length > 0) {
+      const result = await Class.updateOne({ _id: cls._id }, updateDoc);
+      if (result.modifiedCount > 0) {
+        modifiedCount += 1;
+      }
+    }
+  }
+
+  return {
+    matchedCount: classesToUpdate.length,
+    modifiedCount,
+  };
+};
+
+// Fetch all non-deleted students enrolled in a subject (via Student.subjects or Subject.children)
 const getStudentsForSubject = async (subjectId) => {
-  const subject = await Subject.findById(subjectId)
+  const cleanSubjectId = extractIdString(subjectId);
+  if (!isValidObjectId(cleanSubjectId)) return [];
+
+  const subject = await Subject.findById(cleanSubjectId)
     .select("children name code")
     .lean();
 
-  const subjectChildIds = (subject?.children || []).map((id) => id.toString());
+  const subjectChildIds = normalizeIds(subject?.children || []);
 
   const students = await Student.find({
-    $or: [
-      { subjects: subjectId },
-      ...(subjectChildIds.length > 0
-        ? [{ _id: { $in: subjectChildIds } }]
-        : []),
+    $and: [
+      {
+        $or: [
+          { subjects: cleanSubjectId },
+          ...(subjectChildIds.length > 0
+            ? [{ _id: { $in: subjectChildIds } }]
+            : []),
+        ],
+      },
+      notDeletedFilter(),
     ],
   })
-    .select("_id firstName lastName email parentId isSubscribed subjects")
+    .select(
+      "_id firstName lastName email parentId gradeId gradeLevel isSubscribed subjects isDeleted deleted deletedAt",
+    )
     .lean();
 
   const studentIds = students.map((s) => s._id);
   const parents = await Parent.find({
-    $or: [
-      { children: { $in: studentIds } },
-      { _id: { $in: students.map((s) => s.parentId).filter(Boolean) } },
+    $and: [
+      {
+        $or: [
+          { children: { $in: studentIds } },
+          { _id: { $in: students.map((s) => s.parentId).filter(Boolean) } },
+        ],
+      },
+      notDeletedFilter(),
     ],
   })
-    .select("_id firstName lastName email children")
+    .select("_id firstName lastName email children isDeleted deleted deletedAt")
     .lean();
 
   return students.map((st) => {
-    const stIdStr = st._id.toString();
+    const stIdStr = extractIdString(st._id);
     const linkedParents = parents.filter(
       (p) =>
         (Array.isArray(p.children) &&
-          p.children.some((c) => c.toString() === stIdStr)) ||
-        (st.parentId && p._id.toString() === st.parentId.toString()),
+          p.children.some((c) => extractIdString(c) === stIdStr)) ||
+        (st.parentId &&
+          extractIdString(p._id) === extractIdString(st.parentId)),
     );
     return {
       ...st,
@@ -372,40 +869,36 @@ const getStudentsForSubject = async (subjectId) => {
   });
 };
 
-// Resolve the exact list of students for a class:
+// Resolve the exact list of non-deleted students for a class:
 // - If scope === "specific", ONLY the selected studentIds (and group studentIds if any)
-// - If scope === "general", all students in the subject
+// - If scope === "general", all non-deleted students in the subject
 const resolveStudentsForClass = async (classData) => {
   const scope = getEffectiveScope(classData);
-  const explicitIds = Array.from(
-    new Set(
-      (classData.studentIds || [])
-        .map((s) => (s && s._id ? s._id.toString() : s ? s.toString() : null))
-        .filter(Boolean),
-    ),
-  );
+  const explicitIds = extractStudentIds(classData);
   const groupIds = extractGroupIds(classData);
   const groupStudentIds =
     groupIds.length > 0 ? await resolveStudentIdsFromGroups(groupIds) : [];
-  const combinedSpecificIds = [...new Set([...explicitIds, ...groupStudentIds])];
+  const combinedSpecificIds = [
+    ...new Set([...explicitIds, ...groupStudentIds]),
+  ];
 
   if (scope === "specific") {
     if (combinedSpecificIds.length === 0) return [];
-    return Student.find({ _id: { $in: combinedSpecificIds } })
-      .select("_id firstName lastName email parentId")
+    return Student.find({
+      $and: [{ _id: { $in: combinedSpecificIds } }, notDeletedFilter()],
+    })
+      .select(
+        "_id firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+      )
       .lean();
   }
 
-  const subjectId = classData.subjectId?._id || classData.subjectId || null;
-  let students = [];
-  if (subjectId) {
-    students = await getStudentsForSubject(subjectId);
-  }
-
-  return students;
+  const subjectId = extractIdString(classData.subjectId);
+  if (!isValidObjectId(subjectId)) return [];
+  return getStudentsForSubject(subjectId);
 };
 
-// Notify ONLY the resolved students and their linked parents (deduplicated per email per event)
+// Notify ONLY the resolved non-deleted students and their linked non-deleted parents
 const notifyStudentsAndParents = async ({
   students,
   classData,
@@ -444,6 +937,8 @@ const notifyStudentsAndParents = async ({
         : `A new class for ${subjectName} ("${classData.title}") has been scheduled.\nSchedule: ${scheduleDetails}`;
 
   for (const student of students) {
+    if (isDocDeleted(student)) continue;
+
     await sendUniqueNotification({
       title: studentTitle,
       description: studentDescription,
@@ -455,7 +950,10 @@ const notifyStudentsAndParents = async ({
     });
 
     const parents = await Parent.find({
-      $or: [{ children: student._id }, { _id: student.parentId }],
+      $and: [
+        { $or: [{ children: student._id }, { _id: student.parentId }] },
+        notDeletedFilter(),
+      ],
     }).select("_id email firstName lastName");
 
     for (const parent of parents) {
@@ -498,7 +996,8 @@ const notifyClassParticipantsOnCreate = async (classData) => {
     const scheduleDetails = formatSchedules(classData.schedules);
     const isSpecific = getEffectiveScope(classData) === "specific";
 
-    if (classData.teacherId) {
+    const assignedTeachers = getUniqueActiveTeachers(classData);
+    for (const teacher of assignedTeachers) {
       await createAndSendNotification({
         title: `New Class Scheduled: ${classData.title}`,
         description: `A new ${
@@ -506,9 +1005,9 @@ const notifyClassParticipantsOnCreate = async (classData) => {
         }class for ${subjectName} ("${
           classData.title
         }") has been added.\nSchedule: ${scheduleDetails}`,
-        recipientId: classData.teacherId._id,
+        recipientId: teacher._id,
         recipientModel: "Teacher",
-        email: classData.teacherId.email,
+        email: teacher.email,
         type: "class_schedule",
         relatedId: classData._id,
       });
@@ -532,13 +1031,14 @@ const notifyClassParticipantsOnUpdate = async (classData) => {
     const subjectName = classData.subjectId?.name || "Subject";
     const scheduleDetails = formatSchedules(classData.schedules);
 
-    if (classData.teacherId) {
+    const assignedTeachers = getUniqueActiveTeachers(classData);
+    for (const teacher of assignedTeachers) {
       await createAndSendNotification({
         title: `Class Updated: ${classData.title}`,
         description: `The schedule or details for your class "${classData.title}" (${subjectName}) have been updated.\nNew Schedule: ${scheduleDetails}`,
-        recipientId: classData.teacherId._id,
+        recipientId: teacher._id,
         recipientModel: "Teacher",
-        email: classData.teacherId.email,
+        email: teacher.email,
         type: "class_schedule",
         relatedId: classData._id,
       });
@@ -556,37 +1056,121 @@ const notifyClassParticipantsOnUpdate = async (classData) => {
   }
 };
 
-// Filter classes so specific classes only appear for their assigned students
-const filterClassesForStudents = (classes, studentIdSet) => {
-  return classes.filter((cls) => {
-    const classScope = getEffectiveScope(cls);
-    if (classScope !== "specific") return true;
+// Filter classes so only classes with active students that match the student docs appear
+const filterClassesForStudents = async (classes, studentDocs = []) => {
+  if (
+    !Array.isArray(classes) ||
+    !Array.isArray(studentDocs) ||
+    studentDocs.length === 0
+  ) {
+    return [];
+  }
 
-    const assignedIds = (cls.studentIds || []).map((s) =>
-      s && s._id ? s._id.toString() : s.toString(),
-    );
-    return assignedIds.some((id) => studentIdSet.has(id));
-  });
+  const activeStudents = studentDocs.filter(
+    (st) =>
+      st && !isDocDeleted(st) && isValidObjectId(extractIdString(st._id || st)),
+  );
+  if (activeStudents.length === 0) return [];
+
+  const results = await Promise.all(
+    classes.map(async (cls) => {
+      if (!cls) return null;
+      const hasStudents = await hasActiveStudentsInClass(cls);
+      if (!hasStudents) return null;
+
+      for (const student of activeStudents) {
+        if (await isStudentInClass(cls, student)) {
+          return cls;
+        }
+      }
+      return null;
+    }),
+  );
+
+  return results.filter(Boolean);
 };
 
 const formatClassResponse = (cls) => {
   const classObj = cls.toObject ? cls.toObject() : cls;
   const scope = getEffectiveScope(classObj);
+  const activeStudents = Array.isArray(classObj.studentIds)
+    ? classObj.studentIds.filter((s) => !isDocDeleted(s))
+    : [];
+  const activeTeachers = getUniqueActiveTeachers(classObj);
+  const activeTeacher =
+    classObj.teacherId && !isDocDeleted(classObj.teacherId)
+      ? classObj.teacherId
+      : activeTeachers[0] || null;
+
   return {
     ...classObj,
+    title: classObj.title || classObj.name || "Untitled Session",
+    teacherId: activeTeacher,
+    teacherIds: activeTeachers,
+    studentIds: activeStudents,
     scope,
     isGeneral: scope === "general",
-    studentCount: classObj.studentIds ? classObj.studentIds.length : 0,
+    studentCount: activeStudents.length,
     status: evaluateClassStatus(classObj.schedules),
     scheduleDisplay: formatSchedules(classObj.schedules),
   };
 };
 
+// -------------------- REMOVE SUBJECT MEMBERS FROM SUBJECT CLASSES --------------------
+router.post("/remove-subject-members", ...adminOnly, async (req, res) => {
+  try {
+    const statusCheck = await checkRequestingUserStatus(
+      req.user?.id,
+      req.user?.userType,
+    );
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
+
+    const { subjectId, studentIds, teacherIds, classId } = req.body;
+    if (!subjectId) {
+      return res.status(400).json({
+        success: false,
+        message: "subjectId is required",
+      });
+    }
+
+    const result = await removeUsersFromSubjectClasses(subjectId, {
+      studentIds: extractStudentIds({ studentIds }),
+      teacherIds: normalizeIds(teacherIds),
+      classId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Removed users from subject classes",
+      ...result,
+    });
+  } catch (err) {
+    console.error("❌ Failed to remove users from subject classes:", err);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to remove users from subject classes",
+      error: err.message,
+    });
+  }
+});
+
 // -------------------- GET ALL STUDENTS FOR A SUBJECT --------------------
 router.get("/students/:subjectId", async (req, res) => {
   try {
-    const { subjectId } = req.params;
-    const subject = await Subject.findById(subjectId)
+    const cleanSubjectId = extractIdString(req.params.subjectId);
+    if (!isValidObjectId(cleanSubjectId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid subject ID",
+      });
+    }
+
+    const subject = await Subject.findById(cleanSubjectId)
       .select("name code")
       .lean();
 
@@ -597,11 +1181,11 @@ router.get("/students/:subjectId", async (req, res) => {
       });
     }
 
-    const students = await getStudentsForSubject(subjectId);
+    const students = await getStudentsForSubject(cleanSubjectId);
 
     return res.status(200).json({
       success: true,
-      subjectId,
+      subjectId: cleanSubjectId,
       subjectName: subject.name,
       count: students.length,
       data: students,
@@ -619,11 +1203,21 @@ router.get("/students/:subjectId", async (req, res) => {
 // -------------------- SEND NOTIFICATION BY SUBJECT ID --------------------
 router.post("/send-subject-notification/:subjectId", async (req, res) => {
   try {
-    const { subjectId } = req.params;
+    const cleanSubjectId = extractIdString(req.params.subjectId);
+    if (!isValidObjectId(cleanSubjectId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid subject ID",
+      });
+    }
+
     const { title, description, type } = req.body;
 
-    const subject = await Subject.findById(subjectId)
-      .populate("teachers", "firstName lastName email")
+    const subject = await Subject.findById(cleanSubjectId)
+      .populate(
+        "teachers",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
       .lean();
 
     if (!subject) {
@@ -640,22 +1234,26 @@ router.post("/send-subject-notification/:subjectId", async (req, res) => {
       `There is a new update related to the subject "${subjectName}".`;
     const notifType = type || "subject_notification";
 
-    if (subject.teachers && subject.teachers.length > 0) {
-      for (const teacher of subject.teachers) {
-        await createAndSendNotification({
-          title: notifTitle,
-          description: notifDescription,
-          recipientId: teacher._id,
-          recipientModel: "Teacher",
-          email: teacher.email,
-          type: notifType,
-          relatedId: subjectId,
-        });
-      }
+    const activeTeachers = (subject.teachers || []).filter(
+      (t) => !isDocDeleted(t),
+    );
+
+    for (const teacher of activeTeachers) {
+      await createAndSendNotification({
+        title: notifTitle,
+        description: notifDescription,
+        recipientId: teacher._id,
+        recipientModel: "Teacher",
+        email: teacher.email,
+        type: notifType,
+        relatedId: cleanSubjectId,
+      });
     }
 
-    const students = await getStudentsForSubject(subjectId);
+    const students = await getStudentsForSubject(cleanSubjectId);
     for (const student of students) {
+      if (isDocDeleted(student)) continue;
+
       await createAndSendNotification({
         title: notifTitle,
         description: notifDescription,
@@ -663,11 +1261,14 @@ router.post("/send-subject-notification/:subjectId", async (req, res) => {
         recipientModel: "Student",
         email: student.email,
         type: notifType,
-        relatedId: subjectId,
+        relatedId: cleanSubjectId,
       });
 
       const parents = await Parent.find({
-        $or: [{ children: student._id }, { _id: student.parentId }],
+        $and: [
+          { $or: [{ children: student._id }, { _id: student.parentId }] },
+          notDeletedFilter(),
+        ],
       }).select("_id email firstName lastName");
 
       for (const parent of parents) {
@@ -680,7 +1281,7 @@ router.post("/send-subject-notification/:subjectId", async (req, res) => {
           recipientModel: "Parent",
           email: parent.email,
           type: notifType,
-          relatedId: subjectId,
+          relatedId: cleanSubjectId,
         });
       }
     }
@@ -689,7 +1290,7 @@ router.post("/send-subject-notification/:subjectId", async (req, res) => {
       success: true,
       message:
         "Notification sent to subject teachers, students, and parents successfully.",
-      teacherCount: subject.teachers?.length || 0,
+      teacherCount: activeTeachers.length,
       studentCount: students.length,
     });
   } catch (err) {
@@ -705,12 +1306,24 @@ router.post("/send-subject-notification/:subjectId", async (req, res) => {
 // -------------------- CREATE CLASS --------------------
 router.post("/", ...adminOnly, async (req, res) => {
   try {
-    const { title, subjectId, schedules, teacherId, gradeId } = req.body;
+    const statusCheck = await checkRequestingUserStatus(
+      req.user?.id,
+      req.user?.userType,
+    );
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
 
-    if (!title || !subjectId) {
+    const { title, subjectId, schedules, gradeId } = req.body;
+    const cleanSubjectId = extractIdString(subjectId);
+
+    if (!title || !isValidObjectId(cleanSubjectId)) {
       return res.status(400).json({
         success: false,
-        message: "title and subjectId are required",
+        message: "Valid title and subjectId are required",
       });
     }
 
@@ -728,9 +1341,6 @@ router.post("/", ...adminOnly, async (req, res) => {
       groupIds,
     );
 
-    if (audience === "grade" && !gradeId) {
-      // Allow grade-less general subject classes if gradeId wasn't passed
-    }
     if (audience === "groups" && groupIds.length === 0) {
       return res.status(400).json({
         success: false,
@@ -746,9 +1356,15 @@ router.post("/", ...adminOnly, async (req, res) => {
       });
     }
 
-    const subject = await Subject.findById(subjectId)
-      .populate("teachers", "firstName lastName email")
-      .populate("children", "firstName lastName email");
+    const subject = await Subject.findById(cleanSubjectId)
+      .populate(
+        "teachers",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "children",
+        "firstName lastName email isDeleted deleted deletedAt",
+      );
 
     if (!subject) {
       return res.status(404).json({
@@ -757,19 +1373,23 @@ router.post("/", ...adminOnly, async (req, res) => {
       });
     }
 
-    let finalTeacherId = teacherId || null;
-    if (!finalTeacherId && subject.teachers && subject.teachers.length > 0) {
-      finalTeacherId = subject.teachers[0]._id;
-    }
+    const activeSubjectTeachers = (subject.teachers || []).filter(
+      (t) => !isDocDeleted(t),
+    );
+    const resolvedTeachers = await resolveAssignedTeachers(req.body, {
+      activeSubjectTeachers,
+    });
 
+    const cleanGradeId = extractIdString(gradeId);
     const finalStudentIds = isSpecific ? combinedTargetStudentIds : [];
 
     const newClass = await Class.create({
       title,
-      subjectId,
-      teacherId: finalTeacherId,
+      subjectId: cleanSubjectId,
+      teacherId: resolvedTeachers.primaryTeacherId,
+      teacherIds: resolvedTeachers.teacherIds,
       studentIds: finalStudentIds,
-      gradeId: gradeId || undefined,
+      gradeId: isValidObjectId(cleanGradeId) ? cleanGradeId : undefined,
       audience,
       groupIds: audience === "groups" ? groupIds : [],
       schedules: schedules || [],
@@ -777,13 +1397,21 @@ router.post("/", ...adminOnly, async (req, res) => {
 
     const populatePaths = [
       { path: "subjectId", select: "name code description" },
-      { path: "studentIds", select: "firstName lastName email parentId" },
+      {
+        path: "studentIds",
+        select:
+          "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+      },
+      {
+        path: "teacherIds",
+        select: "firstName lastName email isDeleted deleted deletedAt",
+      },
     ];
 
     if (newClass.teacherId) {
       populatePaths.push({
         path: "teacherId",
-        select: "firstName lastName email",
+        select: "firstName lastName email isDeleted deleted deletedAt",
       });
     }
 
@@ -805,6 +1433,37 @@ router.post("/", ...adminOnly, async (req, res) => {
   }
 });
 
+const isTeacherAssignedToClass = (cls = {}, teacherId) => {
+  const cleanTeacherId = extractIdString(teacherId);
+  if (!isValidObjectId(cleanTeacherId) || !cls) return false;
+
+  const directTeacherId = extractIdString(cls.teacherId);
+  if (directTeacherId && directTeacherId === cleanTeacherId) {
+    return true;
+  }
+
+  const assignedTeacherIds = Array.isArray(cls.teacherIds)
+    ? cls.teacherIds
+        .filter((t) => !isDocDeleted(t))
+        .map((t) => extractIdString(t))
+        .filter(Boolean)
+    : [];
+
+  return assignedTeacherIds.includes(cleanTeacherId);
+};
+
+const filterClassesForTeacher = async (classes = [], teacherId) => {
+  if (!Array.isArray(classes) || classes.length === 0) return [];
+  const filtered = await Promise.all(
+    classes.map(async (cls) => {
+      if (!cls || !isTeacherAssignedToClass(cls, teacherId)) return null;
+      const hasStudents = await hasActiveStudentsInClass(cls);
+      return hasStudents ? cls : null;
+    }),
+  );
+  return filtered.filter(Boolean);
+};
+
 // -------------------- FETCH CLASSES BY USER --------------------
 router.get("/by-user", async (req, res) => {
   try {
@@ -818,8 +1477,16 @@ router.get("/by-user", async (req, res) => {
 
     const token = authHeader.split(" ")[1];
     const decoded = verifyToken(token);
-    const userId = decoded.id;
+    const userId = extractIdString(decoded.id);
     const userType = decoded.userType;
+
+    const statusCheck = await checkRequestingUserStatus(userId, userType);
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
 
     let subjectIds = [];
     let classes = [];
@@ -830,8 +1497,18 @@ router.get("/by-user", async (req, res) => {
       case "superadmin":
         classes = await Class.find()
           .populate("subjectId", "name code description")
-          .populate("teacherId", "firstName lastName email")
-          .populate("studentIds", "firstName lastName email parentId");
+          .populate(
+            "teacherId",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "teacherIds",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "studentIds",
+            "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+          );
         break;
 
       case "teacher": {
@@ -841,27 +1518,42 @@ router.get("/by-user", async (req, res) => {
 
         subjectIds = teacherSubjects.map((subj) => subj._id);
 
-        classes = await Class.find({
-          subjectId: { $in: subjectIds },
+        const rawClasses = await Class.find({
+          $and: [
+            { subjectId: { $in: subjectIds } },
+            { $or: [{ teacherId: userId }, { teacherIds: userId }] },
+          ],
         })
           .populate("subjectId", "name code description")
-          .populate("teacherId", "firstName lastName email")
-          .populate("studentIds", "firstName lastName email parentId");
+          .populate(
+            "teacherId",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "teacherIds",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "studentIds",
+            "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+          );
 
+        classes = await filterClassesForTeacher(rawClasses, userId);
         extra.subjects = teacherSubjects;
         break;
       }
 
       case "student": {
-        const student = await Student.findById(userId).populate(
-          "subjects",
-          "name code description",
-        );
+        const student = await Student.findOne({
+          $and: [{ _id: userId }, notDeletedFilter()],
+        })
+          .select("_id gradeId gradeLevel isSubscribed subjects")
+          .populate("subjects", "name code description");
 
         if (!student) {
           return res.status(404).json({
             success: false,
-            message: "Student not found",
+            message: "Student not found or deleted",
           });
         }
 
@@ -876,43 +1568,54 @@ router.get("/by-user", async (req, res) => {
           });
         }
 
-        subjectIds = student.subjects.map((s) => s._id);
+        subjectIds = (student.subjects || []).map((s) => s._id);
 
         const rawClasses = await Class.find({ subjectId: { $in: subjectIds } })
           .populate("subjectId", "name code description")
-          .populate("teacherId", "firstName lastName email")
-          .populate("studentIds", "firstName lastName email parentId");
+          .populate(
+            "teacherId",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "teacherIds",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "studentIds",
+            "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+          );
 
-        classes = filterClassesForStudents(
-          rawClasses,
-          new Set([student._id.toString()]),
-        );
+        classes = await filterClassesForStudents(rawClasses, [student]);
         extra.subjects = student.subjects;
         break;
       }
 
       case "parent": {
-        const parent = await Parent.findById(userId).populate({
+        const parent = await Parent.findOne({
+          $and: [{ _id: userId }, notDeletedFilter()],
+        }).populate({
           path: "children",
+          select:
+            "_id gradeId gradeLevel isSubscribed subjects isDeleted deleted deletedAt",
           populate: { path: "subjects", select: "name code description" },
         });
 
         if (!parent) {
           return res.status(404).json({
             success: false,
-            message: "Parent not found",
+            message: "Parent not found or deleted",
           });
         }
 
-        const subscribedChildren = parent.children.filter(
-          (c) => c.isSubscribed === true,
+        const subscribedChildren = (parent.children || []).filter(
+          (c) => !isDocDeleted(c) && c.isSubscribed === true,
         );
 
         if (subscribedChildren.length === 0) {
           return res.status(200).json({
             success: true,
             userType: "parent",
-            message: "No subscribed children",
+            message: "No active subscribed children",
             subjectIds: [],
             count: 0,
             data: [],
@@ -920,18 +1623,28 @@ router.get("/by-user", async (req, res) => {
         }
 
         subjectIds = subscribedChildren.flatMap((c) =>
-          c.subjects.map((s) => s._id),
-        );
-        const childIdSet = new Set(
-          subscribedChildren.map((c) => c._id.toString()),
+          (c.subjects || []).map((s) => s._id),
         );
 
         const rawClasses = await Class.find({ subjectId: { $in: subjectIds } })
           .populate("subjectId", "name code description")
-          .populate("teacherId", "firstName lastName email")
-          .populate("studentIds", "firstName lastName email parentId");
+          .populate(
+            "teacherId",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "teacherIds",
+            "firstName lastName email isDeleted deleted deletedAt",
+          )
+          .populate(
+            "studentIds",
+            "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+          );
 
-        classes = filterClassesForStudents(rawClasses, childIdSet);
+        classes = await filterClassesForStudents(
+          rawClasses,
+          subscribedChildren,
+        );
         extra.children = subscribedChildren.map((c) => c._id);
         extra.subjects = subscribedChildren.map((c) => ({
           childId: c._id,
@@ -974,54 +1687,6 @@ router.get("/by-user", async (req, res) => {
   }
 });
 
-// -------------------- GET CLASSES BY SUBJECT --------------------
-router.get("/:subjectId", async (req, res) => {
-  const { subjectId } = req.params;
-  const { studentId } = req.query;
-
-  try {
-    let classes = await Class.find({ subjectId })
-      .populate("subjectId", "name code description")
-      .populate("teacherId", "firstName lastName email")
-      .populate("studentIds", "firstName lastName email parentId");
-
-    if (studentId) {
-      classes = filterClassesForStudents(
-        classes,
-        new Set([studentId.toString()]),
-      );
-    } else {
-      const decoded = decodeOptionalAuthUser(req);
-      if (decoded?.userType === "student") {
-        classes = filterClassesForStudents(
-          classes,
-          new Set([decoded.id.toString()]),
-        );
-      } else if (decoded?.userType === "parent") {
-        const parent = await Parent.findById(decoded.id)
-          .select("children")
-          .lean();
-        const childIds = new Set(
-          (parent?.children || []).map((c) => c.toString()),
-        );
-        classes = filterClassesForStudents(classes, childIds);
-      }
-    }
-
-    return res.status(200).json({
-      success: true,
-      data: classes.map(formatClassResponse),
-    });
-  } catch (err) {
-    console.error("❌ Failed to fetch classes:", err);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to fetch classes",
-      error: err.message,
-    });
-  }
-});
-
 // -------------------- GET LESSON FEES --------------------
 router.get("/lesson-fees/lesson-fees", async (req, res) => {
   try {
@@ -1035,8 +1700,16 @@ router.get("/lesson-fees/lesson-fees", async (req, res) => {
 
     const token = authHeader.split(" ")[1];
     const decoded = verifyToken(token);
-    const userId = decoded.id;
+    const userId = extractIdString(decoded.id);
     const userType = decoded.userType;
+
+    const statusCheck = await checkRequestingUserStatus(userId, userType);
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
 
     let lessonFees = [];
 
@@ -1047,32 +1720,54 @@ router.get("/lesson-fees/lesson-fees", async (req, res) => {
           .populate("studentId")
           .sort({ createdAt: -1 })
           .exec();
+        lessonFees = lessonFees.filter(
+          (fee) => !fee.studentId || !isDocDeleted(fee.studentId),
+        );
         break;
 
       case "parent": {
-        const parent = await Parent.findById(userId).populate("children");
+        const parent = await Parent.findOne({
+          $and: [{ _id: userId }, notDeletedFilter()],
+        }).populate("children");
         if (!parent) {
           return res.status(404).json({
             success: false,
-            message: "Parent not found",
+            message: "Parent not found or deleted",
           });
         }
-        const childrenIds = parent.children.map((c) => c._id);
+        const childrenIds = (parent.children || [])
+          .filter((c) => !isDocDeleted(c))
+          .map((c) => c._id);
         lessonFees = await LessonFee.find({
           studentId: { $in: childrenIds },
         })
           .populate("studentId")
           .sort({ createdAt: -1 })
           .exec();
+        lessonFees = lessonFees.filter(
+          (fee) => !fee.studentId || !isDocDeleted(fee.studentId),
+        );
         break;
       }
 
-      case "student":
+      case "student": {
+        const student = await Student.findOne({
+          $and: [{ _id: userId }, notDeletedFilter()],
+        })
+          .select("_id")
+          .lean();
+        if (!student) {
+          return res.status(404).json({
+            success: false,
+            message: "Student not found or deleted",
+          });
+        }
         lessonFees = await LessonFee.find({ studentId: userId })
           .populate("studentId")
           .sort({ createdAt: -1 })
           .exec();
         break;
+      }
 
       default:
         return res.status(400).json({
@@ -1104,13 +1799,132 @@ router.get("/lesson-fees/lesson-fees", async (req, res) => {
   }
 });
 
+// -------------------- GET CLASSES BY SUBJECT --------------------
+router.get("/:subjectId", async (req, res) => {
+  const cleanSubjectId = extractIdString(req.params.subjectId);
+  const queryStudentId = extractIdString(req.query.studentId);
+
+  if (!isValidObjectId(cleanSubjectId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid subject ID",
+    });
+  }
+
+  try {
+    let classes = await Class.find({ subjectId: cleanSubjectId })
+      .populate("subjectId", "name code description")
+      .populate(
+        "teacherId",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "teacherIds",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "studentIds",
+        "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+      );
+
+    if (queryStudentId && isValidObjectId(queryStudentId)) {
+      const targetStudent = await Student.findOne({
+        $and: [{ _id: queryStudentId }, notDeletedFilter()],
+      })
+        .select("_id gradeId gradeLevel isDeleted deleted deletedAt")
+        .lean();
+
+      classes = await filterClassesForStudents(
+        classes,
+        targetStudent ? [targetStudent] : [],
+      );
+    } else {
+      const decoded = decodeOptionalAuthUser(req);
+      if (decoded?.id && decoded?.userType) {
+        const statusCheck = await checkRequestingUserStatus(
+          decoded.id,
+          decoded.userType,
+        );
+        if (!statusCheck.ok) {
+          return res.status(statusCheck.status).json({
+            success: false,
+            message: statusCheck.message,
+          });
+        }
+      }
+
+      if (decoded?.userType === "student") {
+        const studentDoc = await Student.findOne({
+          $and: [{ _id: extractIdString(decoded.id) }, notDeletedFilter()],
+        })
+          .select("_id gradeId gradeLevel isDeleted deleted deletedAt")
+          .lean();
+
+        classes = await filterClassesForStudents(
+          classes,
+          studentDoc ? [studentDoc] : [],
+        );
+      } else if (decoded?.userType === "parent") {
+        const parent = await Parent.findOne({
+          $and: [{ _id: extractIdString(decoded.id) }, notDeletedFilter()],
+        })
+          .select("children")
+          .lean();
+
+        const validChildIds = normalizeIds(parent?.children || []);
+        const activeChildren = await Student.find({
+          $and: [
+            { _id: { $in: validChildIds } },
+            { isSubscribed: true },
+            notDeletedFilter(),
+          ],
+        })
+          .select("_id gradeId gradeLevel isDeleted deleted deletedAt")
+          .lean();
+
+        classes = await filterClassesForStudents(classes, activeChildren);
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: classes.map(formatClassResponse),
+    });
+  } catch (err) {
+    console.error("❌ Failed to fetch classes:", err);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch classes",
+      error: err.message,
+    });
+  }
+});
+
 // -------------------- GET SINGLE CLASS --------------------
 router.get("/:id", async (req, res) => {
+  const cleanClassId = extractIdString(req.params.id);
+  if (!isValidObjectId(cleanClassId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid class ID",
+    });
+  }
+
   try {
-    const classItem = await Class.findById(req.params.id)
+    const classItem = await Class.findById(cleanClassId)
       .populate("subjectId", "name code description")
-      .populate("teacherId", "firstName lastName email")
-      .populate("studentIds", "firstName lastName email parentId");
+      .populate(
+        "teacherId",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "teacherIds",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "studentIds",
+        "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+      );
 
     if (!classItem) {
       return res.status(404).json({
@@ -1120,10 +1934,29 @@ router.get("/:id", async (req, res) => {
     }
 
     const decoded = decodeOptionalAuthUser(req);
+    if (decoded?.id && decoded?.userType) {
+      const statusCheck = await checkRequestingUserStatus(
+        decoded.id,
+        decoded.userType,
+      );
+      if (!statusCheck.ok) {
+        return res.status(statusCheck.status).json({
+          success: false,
+          message: statusCheck.message,
+        });
+      }
+    }
+
     if (decoded?.userType === "student") {
-      const allowed = filterClassesForStudents(
+      const studentDoc = await Student.findOne({
+        $and: [{ _id: extractIdString(decoded.id) }, notDeletedFilter()],
+      })
+        .select("_id gradeId gradeLevel isDeleted deleted deletedAt")
+        .lean();
+
+      const allowed = await filterClassesForStudents(
         [classItem],
-        new Set([decoded.id.toString()]),
+        studentDoc ? [studentDoc] : [],
       );
       if (allowed.length === 0) {
         return res.status(403).json({
@@ -1132,17 +1965,31 @@ router.get("/:id", async (req, res) => {
         });
       }
     } else if (decoded?.userType === "parent") {
-      const parent = await Parent.findById(decoded.id)
+      const parent = await Parent.findOne({
+        $and: [{ _id: extractIdString(decoded.id) }, notDeletedFilter()],
+      })
         .select("children")
         .lean();
-      const childIds = new Set(
-        (parent?.children || []).map((c) => c.toString()),
+
+      const validChildIds = normalizeIds(parent?.children || []);
+      const activeChildren = await Student.find({
+        $and: [
+          { _id: { $in: validChildIds } },
+          { isSubscribed: true },
+          notDeletedFilter(),
+        ],
+      })
+        .select("_id gradeId gradeLevel isDeleted deleted deletedAt")
+        .lean();
+
+      const allowed = await filterClassesForStudents(
+        [classItem],
+        activeChildren,
       );
-      const allowed = filterClassesForStudents([classItem], childIds);
       if (allowed.length === 0) {
         return res.status(403).json({
           success: false,
-          message: "No child assigned to this class",
+          message: "No active child assigned to this class",
         });
       }
     }
@@ -1163,10 +2010,29 @@ router.get("/:id", async (req, res) => {
 
 // -------------------- UPDATE CLASS --------------------
 router.put("/:id", ...adminOnly, async (req, res) => {
-  try {
-    const { title, subjectId, teacherId, schedules, gradeId } = req.body;
+  const cleanClassId = extractIdString(req.params.id);
+  if (!isValidObjectId(cleanClassId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid class ID",
+    });
+  }
 
-    const existing = await Class.findById(req.params.id);
+  try {
+    const statusCheck = await checkRequestingUserStatus(
+      req.user?.id,
+      req.user?.userType,
+    );
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
+
+    const { title, subjectId, schedules, gradeId } = req.body;
+
+    const existing = await Class.findById(cleanClassId);
     if (!existing) {
       return res.status(404).json({
         success: false,
@@ -1178,7 +2044,7 @@ router.put("/:id", ...adminOnly, async (req, res) => {
       Array.isArray(req.body.studentIds) || Array.isArray(req.body.students);
     const extractedStudentIds = hasExplicitStudents
       ? extractStudentIds(req.body)
-      : (existing.studentIds || []).map((id) => id.toString());
+      : extractStudentIds(existing);
 
     const groupIds = Array.isArray(req.body.groupIds)
       ? extractGroupIds(req.body)
@@ -1205,25 +2071,42 @@ router.put("/:id", ...adminOnly, async (req, res) => {
       });
     }
 
+    const cleanSubjectId = extractIdString(subjectId);
+    const cleanGradeId = extractIdString(gradeId);
+    const resolvedTeachers = await resolveAssignedTeachers(req.body, {
+      existingClass: existing,
+    });
+
     const updateFields = {
       ...(title && { title }),
-      ...(subjectId && { subjectId }),
-      ...(teacherId && { teacherId }),
+      ...(isValidObjectId(cleanSubjectId) && { subjectId: cleanSubjectId }),
+      teacherId: resolvedTeachers.primaryTeacherId,
+      teacherIds: resolvedTeachers.teacherIds,
       ...(schedules && { schedules }),
-      ...(gradeId && { gradeId }),
+      ...(isValidObjectId(cleanGradeId) && { gradeId: cleanGradeId }),
       audience: nextAudience,
       groupIds: nextAudience === "groups" ? groupIds : [],
       studentIds: isSpecific ? combinedStudentIds : [],
     };
 
     const updatedClass = await Class.findByIdAndUpdate(
-      req.params.id,
+      cleanClassId,
       { $set: updateFields },
       { new: true, runValidators: true },
     )
       .populate("subjectId", "name code description")
-      .populate("teacherId", "firstName lastName email")
-      .populate("studentIds", "firstName lastName email parentId");
+      .populate(
+        "teacherId",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "teacherIds",
+        "firstName lastName email isDeleted deleted deletedAt",
+      )
+      .populate(
+        "studentIds",
+        "firstName lastName email parentId gradeId gradeLevel isDeleted deleted deletedAt",
+      );
 
     await notifyClassParticipantsOnUpdate(updatedClass);
 
@@ -1244,8 +2127,27 @@ router.put("/:id", ...adminOnly, async (req, res) => {
 
 // -------------------- DELETE CLASS --------------------
 router.delete("/:id", ...adminOnly, async (req, res) => {
+  const cleanClassId = extractIdString(req.params.id);
+  if (!isValidObjectId(cleanClassId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid class ID",
+    });
+  }
+
   try {
-    const deletedClass = await Class.findByIdAndDelete(req.params.id);
+    const statusCheck = await checkRequestingUserStatus(
+      req.user?.id,
+      req.user?.userType,
+    );
+    if (!statusCheck.ok) {
+      return res.status(statusCheck.status).json({
+        success: false,
+        message: statusCheck.message,
+      });
+    }
+
+    const deletedClass = await Class.findByIdAndDelete(cleanClassId);
 
     if (!deletedClass) {
       return res.status(404).json({
@@ -1268,4 +2170,6 @@ router.delete("/:id", ...adminOnly, async (req, res) => {
   }
 });
 
+router.addUsersToSubjectClasses = addUsersToSubjectClasses;
+router.removeUsersFromSubjectClasses = removeUsersFromSubjectClasses;
 module.exports = router;
