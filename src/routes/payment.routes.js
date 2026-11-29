@@ -10,6 +10,7 @@ const Class = require("../models/Class");
 const Pricing = require("../models/Pricing"); // <-- Pricing model
 const authMiddleware = require("../middlewares/auth.middleware");
 const paymentController = require("../controllers/payment.controller");
+const { requirePaymentMethod } = require("../middlewares/paymentMethod.middleware");
 
 const log = (...args) => console.log("[payment]", ...args);
 
@@ -206,6 +207,7 @@ router.post(
   "/pay-lesson-fee",
   authMiddleware,
   authMiddleware.requireRoles("parent", "admin"),
+  requirePaymentMethod("paystack"),
   resolveSubscriptionPricing,
   paymentController.initializePayment,
 );
