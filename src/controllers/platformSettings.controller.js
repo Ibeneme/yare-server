@@ -1,5 +1,6 @@
 const PlatformSettings = require("../models/PlatformSettings");
 const settings = require("../services/platformSettings.service");
+const { PAYMENT_MODES } = require("../config/constants");
 
 const bad = (m, s = 400) => Object.assign(new Error(m), { status: s });
 const PRESETS = [7, 14, 28, 42]; // 1 week, 2 weeks, 4 weeks, 6 weeks; any other whole number 1–365 is accepted
@@ -25,4 +26,21 @@ const updateTrial = async (req, res) => {
   res.json({ success: true, data: doc, trialPresets: PRESETS });
 };
 
-module.exports = { getAll, updateTrial };
+/** Parent (and admin): which payment methods are switched on. Nothing else from the settings is exposed. */
+const getPaymentMethods = async (_req, res) => {
+  res.json({ success: true, data: await settings.getPaymentMethods() });
+};
+
+/** Admin: PUT { mode: "paystack" | "bank_transfer" | "both" } */
+const updatePaymentMethods = async (req, res) => {
+  const mode = typeof req.body?.mode === "string" ? req.body.mode.trim() : "";
+  if (!PAYMENT_MODES.includes(mode)) throw bad(`mode must be one of: ${PAYMENT_MODES.join(", ")}`);
+  await settings.get();
+  await PlatformSettings.updateOne(
+    { key: "platform" },
+    { $set: { "payments.mode": mode, "payments.updatedAt": new Date(), "payments.updatedBy": req.user.id, updatedBy: req.user.id } }
+  );
+  res.json({ success: true, data: await settings.getPaymentMethods() });
+};
+
+module.exports = { getAll, updateTrial, getPaymentMethods, updatePaymentMethods };

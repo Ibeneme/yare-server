@@ -36,6 +36,13 @@ const studentSchema = new mongoose.Schema(
         reportText: { type: String, required: true },
       },
     ],
+    // Manual bank-transfer flow: "pending" while a receipt awaits review, "enrolled" once approved.
+    enrollmentStatus: {
+      type: String,
+      enum: ["not_enrolled", "pending", "enrolled"],
+      default: "not_enrolled",
+      index: true,
+    },
     isPay: { type: Boolean, default: false },
     isPaid: { type: Boolean, default: false },
     isSubscribed: { type: Boolean, default: false },

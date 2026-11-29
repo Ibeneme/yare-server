@@ -5,4 +5,14 @@ const get = async () =>
 
 const getTrial = async () => (await get()).trial;
 
-module.exports = { get, getTrial };
+/** What parents may use right now. Older documents without `payments` count as "both". */
+const getPaymentMethods = async () => {
+  const mode = (await get()).payments?.mode || "both";
+  return {
+    mode,
+    paystack: mode === "paystack" || mode === "both",
+    bankTransfer: mode === "bank_transfer" || mode === "both",
+  };
+};
+
+module.exports = { get, getTrial, getPaymentMethods };
