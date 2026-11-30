@@ -1,7 +1,7 @@
 const Admin = require("../models/Admin");
 const Teacher = require("../models/Teacher");
 const { transferSuperAdmin } = require("../services/superAdmin.service");
-const { generateToken } = require("../services/token.service");
+const { generateAccessToken } = require("../services/token.service");
 const sendEmail = require("../services/mail.service");
 
 const listAdmins = async (req, res) => {
@@ -49,7 +49,7 @@ const transfer = async (req, res) => {
       previousSuperAdmin: { _id: previousSuperAdmin._id, email: previousSuperAdmin.email, role: previousSuperAdmin.role },
     },
     // fresh token reflecting the demotion
-    token: generateToken(previousSuperAdmin._id, "admin", undefined, { role: previousSuperAdmin.role }),
+    token: generateAccessToken({ id: previousSuperAdmin._id, userType: "admin", role: previousSuperAdmin.role }),
   });
 };
 
@@ -82,7 +82,19 @@ const createAdmin = async (req, res) => {
   if (await Admin.findOne({ email: normalized })) {
     return res.status(409).json({ success: false, message: "An admin with this email already exists" });
   }
-  const admin = await Admin.create({ email: normalized, password, role: "admin", userType: "admin", firstName, lastName });
+  const { createWithUsername, normalizeUsername, usernameProblem } = require("../services/username.service");
+  if (normalizeUsername(req.body.username) && usernameProblem(req.body.username)) {
+    return res.status(400).json({ success: false, message: usernameProblem(req.body.username), field: "username" });
+  }
+  let admin;
+  try {
+    admin = await createWithUsername(req.body.username, "admin", (_id, username) =>
+      Admin.create({ _id, ...(username && { username }), email: normalized, password, role: "admin", userType: "admin", firstName, lastName }),
+    );
+  } catch (e) {
+    if (e.status === 409) return res.status(409).json({ success: false, message: e.message, field: "username" });
+    throw e;
+  }
   sendEmail(normalized, "Your Yare admin account", `<p>Hello ${firstName}, an admin account was created for you on Yare. Your password was shared by the Super Admin; please change it after signing in.</p>`).catch(() => {});
   res.status(201).json({ success: true, data: { _id: admin._id, email: admin.email, role: admin.role, firstName, lastName } });
 };

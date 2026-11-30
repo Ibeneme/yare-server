@@ -1,27 +1,18 @@
-function generatePassword(length = 8) {
-  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  const lower = "abcdefghijklmnopqrstuvwxyz";
-  const digits = "0123456789";
-  const symbols = "!@#$%^&*()_+-=[]{}|;:,.<>?";
+const crypto = require("crypto");
 
-  const all = upper + lower + digits + symbols;
-
-  const getRandom = (str) => str[Math.floor(Math.random() * str.length)];
-
-  let password = [
-    getRandom(upper),
-    getRandom(lower),
-    getRandom(digits),
-    getRandom(symbols),
-  ];
-
-  for (let i = password.length; i < length; i++) {
-    password.push(getRandom(all));
+/** Random password for new accounts (cryptographically secure; at least one of each character class). */
+function generatePassword(length = 12) {
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%^&*-_=+?"];
+  const all = sets.join("");
+  const pick = (str) => str[crypto.randomInt(str.length)];
+  const chars = sets.map(pick);
+  while (chars.length < Math.max(length, 12)) chars.push(pick(all));
+  // Fisher–Yates shuffle with a secure RNG
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
   }
-
-  password = password.sort(() => 0.5 - Math.random()).join("");
-
-  return password;
+  return chars.join("");
 }
 
 module.exports = generatePassword;

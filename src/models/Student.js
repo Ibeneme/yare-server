@@ -9,7 +9,24 @@ const studentSchema = new mongoose.Schema(
     class: String,
     courses: [String],
     email: { type: String, required: true, unique: true },
-    password: { type: String, required: true },
+    password: { type: String, required: true, select: false }, // opt in with .select("+password")
+    // Unique across all account types (see services/username.service.js). Lowercase, trimmed.
+    username: { type: String, lowercase: true, trim: true, unique: true, sparse: true },
+    // Chosen illustrated avatar (validated by services/avatar.service.js). null = default face.
+    avatarConfig: { type: Object, default: null },
+    // Teen Mode: a playful UI theme for the dashboard and pages. On by default for students,
+    // switchable any time in Settings.
+    isTeen: { type: Boolean, default: true },
+    // Optional cartoon avatar from the Teen Pack (only shown while Teen Mode is on; null = standard avatar).
+    teenAvatar: { type: Object, default: null },
+    // School ID (shown on the profile): random, never sequential, e.g. "YH-7K3Q9P".
+    schoolId: { type: String, uppercase: true, trim: true, unique: true, sparse: true },
+    // Optional Quick PIN sign-in (4 digits). Only a peppered bcrypt hash is stored.
+    pinHash: { type: String, select: false, default: null },
+    quickPinEnabled: { type: Boolean, default: false },
+    pinSetAt: { type: Date, default: null },
+    pinFailedCount: { type: Number, default: 0, select: false },
+    pinLockedUntil: { type: Date, default: null, select: false },
     // Optional: students may self-register; wards created by a parent carry parentId.
     parentId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -90,6 +107,18 @@ studentSchema.pre("save", async function (next) {
   next();
 });
 
+// Every student gets a school ID they can sign in with.
+studentSchema.pre("save", async function (next) {
+  if (this.schoolId) return next();
+  try {
+    const { generateUniqueSchoolId } = require("../services/schoolId.service");
+    this.schoolId = await generateUniqueSchoolId();
+  } catch (e) {
+    console.error("school ID generation failed:", e.message); // backfilled at next start
+  }
+  next();
+});
+
 // Hash password before saving
 studentSchema.pre("save", async function (next) {
   if (!this.isModified("password")) return next();
@@ -99,6 +128,7 @@ studentSchema.pre("save", async function (next) {
 
 // Compare passwords
 studentSchema.methods.matchPassword = async function (enteredPassword) {
+  if (!this.password || typeof enteredPassword !== "string") return false;
   return await bcrypt.compare(enteredPassword, this.password);
 };
 

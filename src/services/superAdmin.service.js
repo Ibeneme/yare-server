@@ -18,7 +18,7 @@ const transferSuperAdmin = async ({ currentSuperAdminId, teacherId }) => {
   }
   const [current, teacher] = await Promise.all([
     Admin.findById(currentSuperAdminId),
-    Teacher.findById(teacherId),
+    Teacher.findById(teacherId).select("+password"),
   ]);
   if (!current || current.role !== "superadmin") {
     const e = new Error("Only the current Super Admin can transfer the role");

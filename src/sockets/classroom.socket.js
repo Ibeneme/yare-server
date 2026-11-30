@@ -13,6 +13,9 @@ const Admin = require("../models/Admin");
 const { getAccessState } = require("../services/access.service");
 const { uploadToBackblaze } = require("../utils/uploadToBackblaze");
 const state = require("./roomState");
+const { recordClassJoin, recordParticipation } = require("../services/activity.service");
+const { recordFeature } = require("../services/analytics.service");
+const { reportWrongSection } = require("../services/attendance.service");
 
 const {
   rooms,
@@ -240,6 +243,8 @@ const registerClassroomSockets = (io) => {
             classId: roomId,
           });
           if (!access.allowed) {
+            // A teacher trying to enter someone else's class is flagged to the admins.
+            if (user.userType === "teacher") void reportWrongSection({ teacherId: user.id, classId: roomId });
             socket.emit("join-denied", {
               reason: "You do not have access to this class",
             });
@@ -265,8 +270,18 @@ const registerClassroomSockets = (io) => {
           }
           isHostUser = access.isHost;
           role = access.role;
+          recordFeature(user, "live_class_join");
           name = (await displayName(user.id, user.userType)) || name;
           userKey = `${user.userType}:${user.id}`;
+        }
+
+        // Ranks & Badges: class attended (students) or session hosted (teachers). Best effort.
+        if (user) {
+          Class.findById(roomId)
+            .select("schedules subjectId")
+            .lean()
+            .then((cls) => cls && recordClassJoin({ user, cls, isHost: isHostUser }))
+            .catch(() => {});
         }
 
         // one live session per person
@@ -534,6 +549,7 @@ const registerClassroomSockets = (io) => {
       if (!r) return;
       (raisedHands[r] = raisedHands[r] || new Set()).add(socket.id);
       io.in(r).emit("raise-hand", socket.id);
+      recordParticipation(socket.data.user, r); // Ranks: "Active Participant"
     });
     socket.on("lower-hand", () => {
       const r = roomOf();
@@ -581,6 +597,7 @@ const registerClassroomSockets = (io) => {
       };
       state.pushChat(r, out);
       socket.to(r).emit("chat-message", out);
+      recordParticipation(socket.data.user, r); // Ranks: "Active Participant"
     });
 
     // ---- reactions

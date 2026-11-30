@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 const mongoose = require("mongoose");
 const Subject = require("../models/Subject");
 const Student = require("../models/Student");
@@ -947,7 +948,7 @@ const handleSubjectMembers = async (req, res, defaultAction = "add") => {
 };
 
 // -------------------- GET ASSIGNED STUDENTS FOR SUBJECT / CLASS --------------------
-router.get("/:id/students", async (req, res) => {
+router.get("/:id/students", authMiddleware, async (req, res) => {
   try {
     const subjectId = extractIdString(req.params.id);
     if (!isValidObjectId(subjectId)) {
@@ -1113,7 +1114,7 @@ router.delete("/:id/students/:studentId", requireAdmin, (req, res) =>
 );
 
 // -------------------- CREATE SUBJECT --------------------
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { name, code, description, gradeLevel, isActive, teachers } =
       req.body;
@@ -1152,7 +1153,43 @@ router.post("/", async (req, res) => {
 });
 
 // -------------------- GET ALL SUBJECTS --------------------
-router.get("/", async (req, res) => {
+// -------------------- PUBLIC: ACTIVE SUBJECTS FOR THE WEBSITE --------------------
+/**
+ * GET /api/subject/public — what the public /subjects page shows. No sign-in needed.
+ * Only active subjects, and only public facts (name, description, class levels, counts):
+ * never students, teachers' details or class membership.
+ */
+let publicCache = { at: 0, data: null };
+router.get("/public", async (req, res) => {
+  try {
+    if (!publicCache.data || Date.now() - publicCache.at > 60_000) {
+      const subjects = await Subject.find({ isActive: { $ne: false } })
+        .select("name code description gradeLevel teachers classes updatedAt")
+        .populate("gradeLevel", "title")
+        .sort({ name: 1 })
+        .lean();
+      publicCache = {
+        at: Date.now(),
+        data: subjects.map((sub) => ({
+          _id: sub._id,
+          name: sub.name,
+          code: sub.code || null,
+          description: sub.description || "",
+          grades: (sub.gradeLevel || []).filter(Boolean).map((g) => g.title).filter(Boolean),
+          teacherCount: (sub.teachers || []).length,
+          classCount: (sub.classes || []).length,
+        })),
+      };
+    }
+    res.setHeader("Cache-Control", "public, max-age=60");
+    return res.json({ success: true, data: publicCache.data });
+  } catch (err) {
+    console.error("public subjects failed:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to fetch subjects" });
+  }
+});
+
+router.get("/", authMiddleware, async (req, res) => {
   try {
     const subjects = await Subject.find()
       .populate("teachers", TEACHER_DETAIL_FIELDS)
@@ -1480,7 +1517,7 @@ router.get("/token", async (req, res) => {
 });
 
 // -------------------- GET SINGLE SUBJECT --------------------
-router.get("/:id", async (req, res) => {
+router.get("/:id", authMiddleware, async (req, res) => {
   try {
     const subjectId = extractIdString(req.params.id);
     if (!isValidObjectId(subjectId)) {
@@ -1513,7 +1550,7 @@ router.get("/:id", async (req, res) => {
 });
 
 // -------------------- UPDATE SUBJECT --------------------
-router.put("/:id", async (req, res) => {
+router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const subjectId = extractIdString(req.params.id);
     if (!isValidObjectId(subjectId)) {
@@ -1578,7 +1615,7 @@ router.put("/:id", async (req, res) => {
 });
 
 // -------------------- DELETE SUBJECT --------------------
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const subjectId = extractIdString(req.params.id);
     if (!isValidObjectId(subjectId)) {
@@ -1611,7 +1648,7 @@ router.delete("/:id", async (req, res) => {
 });
 
 // -------------------- FILTER SUBJECTS BY USER ROLE --------------------
-router.post("/filter-by-user", async (req, res) => {
+router.post("/filter-by-user", authMiddleware, async (req, res) => {
   try {
     const { userType, id } = req.body;
     const cleanId = extractIdString(id);

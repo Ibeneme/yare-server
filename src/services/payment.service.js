@@ -57,6 +57,15 @@ const fulfillPayment = async (reference, paymentData, verifiedBy) => {
         paymentService: "paystack",
         details: paymentData,
       };
+      // Ranks: did the parent renew before the current plan ran out? (checked before it's replaced)
+      if (record.studentId) {
+        await require("./activity.service").recordPaymentTiming({
+          parentId: (tx && tx.parentId) || record.payerId,
+          studentId: record.studentId,
+          paidAt,
+          ref: reference,
+        });
+      }
       record.expiresAt = expiresAt;
       record.expired = new Date() > expiresAt;
       await record.save();

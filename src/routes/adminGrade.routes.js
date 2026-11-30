@@ -1,9 +1,10 @@
 const express = require("express");
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 const Grade = require("../models/Grade");
 
 // CREATE grade
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
   const { title, description } = req.body;
 
   if (!title || !description) {
@@ -31,7 +32,7 @@ router.post("/", async (req, res) => {
 });
 
 // GET all grades
-router.get("/", async (req, res) => {
+router.get("/", authMiddleware, async (req, res) => {
   try {
     const grades = await Grade.find().sort({ createdAt: -1 });
     return res.status(200).json({ success: true, data: grades });
@@ -45,7 +46,7 @@ router.get("/", async (req, res) => {
 });
 
 // GET single grade by ID
-router.get("/:id", async (req, res) => {
+router.get("/:id", authMiddleware, async (req, res) => {
   try {
     const grade = await Grade.findById(req.params.id);
     if (!grade) {
@@ -64,7 +65,7 @@ router.get("/:id", async (req, res) => {
 });
 
 // UPDATE grade
-router.put("/:id", async (req, res) => {
+router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   const { title, description } = req.body;
 
   if (!title || !description) {
@@ -102,7 +103,7 @@ router.put("/:id", async (req, res) => {
 });
 
 // DELETE grade
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const grade = await Grade.findByIdAndDelete(req.params.id);
 

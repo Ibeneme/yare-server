@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 const mongoose = require("mongoose");
 const Department = require("../models/Department");
 const Course = require("../models/Course");
@@ -10,7 +11,7 @@ const validateCourseIds = (courseIds) => {
   return courseIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
 };
 
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
     try {
       const { name, courseIds } = req.body;
   
@@ -51,7 +52,7 @@ router.post("/", async (req, res) => {
   });
 
 // READ ALL - GET /api/departments
-router.get("/", async (req, res) => {
+router.get("/", authMiddleware, async (req, res) => {
   try {
     const departments = await Department.find().populate("courseIds");
     res.json({ success: true, departments });
@@ -62,7 +63,7 @@ router.get("/", async (req, res) => {
 });
 
 // READ ONE - GET /api/departments/:id
-router.get("/:id", async (req, res) => {
+router.get("/:id", authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -84,7 +85,7 @@ router.get("/:id", async (req, res) => {
 });
 
 // UPDATE - PUT /api/departments/:id
-router.put("/:id", async (req, res) => {
+router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, courseIds } = req.body;
@@ -123,7 +124,7 @@ router.put("/:id", async (req, res) => {
 });
 
 // DELETE - DELETE /api/departments/:id
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { id } = req.params;
 

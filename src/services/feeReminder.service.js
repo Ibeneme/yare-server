@@ -74,6 +74,8 @@ const runFeeReminders = async (now = new Date()) => {
         `${name}'s Yare account is view-only`
       );
       await Student.updateOne({ _id: s._id }, { readOnlyNotified: true, isSubscribed: false, isPaid: false });
+      // Counts against the parent's "Consistency Champion" badge.
+      require("./activity.service").recordRenewalMissed(s.parentId, s._id);
     }
   }
 };

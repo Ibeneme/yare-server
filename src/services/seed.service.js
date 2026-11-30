@@ -11,6 +11,11 @@ const seedSuperAdmin = async () => {
   const existing = await Admin.findOne({ role: "superadmin", isDeleted: { $ne: true } });
   if (existing) return existing;
 
+  if (!SUPER_ADMIN_EMAIL) {
+    console.error("[seed] No Super Admin exists and SUPER_ADMIN_EMAIL is not set; skipping seeding.");
+    return null;
+  }
+
   // If the seed address exists as a normal admin (e.g. after a manual DB edit), promote it.
   const byEmail = await Admin.findOne({ email: SUPER_ADMIN_EMAIL });
   if (byEmail) {
@@ -19,11 +24,12 @@ const seedSuperAdmin = async () => {
     byEmail.isDeleted = false;
     byEmail.isSuspended = false;
     await byEmail.save();
-    console.log("Promoted", SUPER_ADMIN_EMAIL, "to Super Admin");
+    console.log("Promoted the configured SUPER_ADMIN_EMAIL to Super Admin");
     return byEmail;
   }
 
-  const password = SUPER_ADMIN_PASSWORD;
+  // No default password: use the configured one, or a random one that is emailed (never logged).
+  const password = SUPER_ADMIN_PASSWORD || crypto.randomBytes(18).toString("base64url");
   const admin = await Admin.create({
     email: SUPER_ADMIN_EMAIL,
     password,
@@ -33,7 +39,7 @@ const seedSuperAdmin = async () => {
     firstName: "Super",
     lastName: "Admin",
   });
-  console.log("Seeded Super Admin account:", SUPER_ADMIN_EMAIL);
+  console.log("Seeded Super Admin account");
 
   if (!SUPER_ADMIN_PASSWORD) {
     // The generated password is emailed, never logged.
