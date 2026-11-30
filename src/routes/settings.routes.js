@@ -4,6 +4,7 @@ const SettingReport = require("../models/SettingReport");
 const Admin = require("../models/Admin");
 
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 
 // 🔹 7. Get All Prices (local + international)
 router.get("/all-prices", async (req, res) => {
@@ -29,7 +30,7 @@ router.get("/all-prices", async (req, res) => {
   }
 });
 
-router.post("/set-local-price", async (req, res) => {
+router.post("/set-local-price", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { localPrice, id } = req.body;
 
@@ -79,7 +80,7 @@ router.get("/get-local-price", async (req, res) => {
 });
 
 // 🔹 3. Set International Price
-router.post("/set-international-price", async (req, res) => {
+router.post("/set-international-price", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { internationalPrice, id } = req.body;
 
@@ -132,7 +133,7 @@ router.get("/get-international-price", async (req, res) => {
 });
 
 // 🔹 5. Submit Report
-router.post("/report", async (req, res) => {
+router.post("/report", authMiddleware, async (req, res) => {
   try {
     const { email, title, description } = req.body;
 
@@ -157,7 +158,7 @@ router.post("/report", async (req, res) => {
 });
 
 // 🔹 6. Fetch All Reports
-router.get("/reports", async (req, res) => {
+router.get("/reports", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const reports = await SettingReport.find().sort({ createdAt: -1 });
 
@@ -168,7 +169,7 @@ router.get("/reports", async (req, res) => {
 });
 
 // Add Discount
-router.post("/discount-feature/discounts", async (req, res) => {
+router.post("/discount-feature/discounts", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { title, percentage } = req.body;
 
@@ -204,7 +205,7 @@ router.post("/discount-feature/discounts", async (req, res) => {
 });
 
 // Update Discount by Index
-router.put("/discount-feature/discounts/:index", async (req, res) => {
+router.put("/discount-feature/discounts/:index", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
     const { title, percentage } = req.body;
@@ -240,7 +241,7 @@ router.put("/discount-feature/discounts/:index", async (req, res) => {
 });
 
 // Remove Discount by Index
-router.delete("/discount-feature/discounts/:index", async (req, res) => {
+router.delete("/discount-feature/discounts/:index", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
 

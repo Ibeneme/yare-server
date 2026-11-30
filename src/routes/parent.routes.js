@@ -3,8 +3,13 @@ const Parent = require("../models/Parent");
 const Student = require("../models/Student");
 const sendEmail = require("../services/mail.service");
 const generatePassword = require("../services/password.service");
+const auth = require("../middlewares/auth.middleware");
+const { revokeAllForUser } = require("../services/session.service");
 
 const router = express.Router();
+
+// Legacy parent management: admins only (it previously had no authentication at all).
+router.use(...auth.adminOnly);
 
 router.post("/", async (req, res) => {
   const { firstName, lastName, email, phoneNumber, children = [] } = req.body;
@@ -29,8 +34,10 @@ router.post("/", async (req, res) => {
       childDocs = await Promise.all(
         children.map(async (child) => {
           const studentPassword = generatePassword();
+          // eslint-disable-next-line no-unused-vars
+          const { username, schoolId, pinHash, quickPinEnabled, pinSetAt, pinFailedCount, pinLockedUntil, avatarConfig, teenAvatar, ...fields } = child || {};
           const student = new Student({
-            ...child,
+            ...fields,
             password: studentPassword,
           });
 
@@ -62,7 +69,7 @@ router.post("/", async (req, res) => {
     });
   } catch (err) {
     console.error("Error creating parent:", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Server error" });
   }
 });
 
@@ -71,7 +78,7 @@ router.get("/", async (req, res) => {
     const parents = await Parent.find().populate("children");
     res.json(parents);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Server error" });
   }
 });
 
@@ -81,7 +88,7 @@ router.get("/:id", async (req, res) => {
     if (!parent) return res.status(404).json({ message: "Parent not found" });
     res.json(parent);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Server error" });
   }
 });
 
@@ -97,7 +104,7 @@ router.put("/:id", async (req, res) => {
     if (!parent) return res.status(404).json({ message: "Parent not found" });
     res.json(parent);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Server error" });
   }
 });
 
@@ -107,13 +114,16 @@ router.delete("/:id", async (req, res) => {
     const parent = await Parent.findById(req.params.id);
     if (!parent) return res.status(404).json({ message: "Parent not found" });
 
-    // Delete children
-    await Student.deleteMany({ _id: { $in: parent.children } });
-
-    await parent.remove();
+    // Delete children, then the parent, and end all their sessions
+    const childIds = parent.children || [];
+    await Student.deleteMany({ _id: { $in: childIds } });
+    await parent.deleteOne();
+    await revokeAllForUser(parent._id, "parent", "account_disabled");
+    await require("../services/username.service").releaseUsernames(parent._id);
+    await Promise.all(childIds.map((cid) => revokeAllForUser(cid, "student", "account_disabled")));
     res.json({ message: "Parent and children deleted successfully." });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Server error" });
   }
 });
 

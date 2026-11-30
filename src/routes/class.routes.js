@@ -1160,7 +1160,7 @@ router.post("/remove-subject-members", ...adminOnly, async (req, res) => {
 });
 
 // -------------------- GET ALL STUDENTS FOR A SUBJECT --------------------
-router.get("/students/:subjectId", async (req, res) => {
+router.get("/students/:subjectId", authMiddleware, async (req, res) => {
   try {
     const cleanSubjectId = extractIdString(req.params.subjectId);
     if (!isValidObjectId(cleanSubjectId)) {
@@ -1201,7 +1201,7 @@ router.get("/students/:subjectId", async (req, res) => {
 });
 
 // -------------------- SEND NOTIFICATION BY SUBJECT ID --------------------
-router.post("/send-subject-notification/:subjectId", async (req, res) => {
+router.post("/send-subject-notification/:subjectId", ...authMiddleware.staffOnly, async (req, res) => {
   try {
     const cleanSubjectId = extractIdString(req.params.subjectId);
     if (!isValidObjectId(cleanSubjectId)) {
@@ -1800,7 +1800,7 @@ router.get("/lesson-fees/lesson-fees", async (req, res) => {
 });
 
 // -------------------- GET CLASSES BY SUBJECT --------------------
-router.get("/:subjectId", async (req, res) => {
+router.get("/:subjectId", authMiddleware, async (req, res) => {
   const cleanSubjectId = extractIdString(req.params.subjectId);
   const queryStudentId = extractIdString(req.query.studentId);
 
@@ -1901,7 +1901,7 @@ router.get("/:subjectId", async (req, res) => {
 });
 
 // -------------------- GET SINGLE CLASS --------------------
-router.get("/:id", async (req, res) => {
+router.get("/:id", authMiddleware, async (req, res) => {
   const cleanClassId = extractIdString(req.params.id);
   if (!isValidObjectId(cleanClassId)) {
     return res.status(400).json({

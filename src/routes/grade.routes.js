@@ -4,8 +4,9 @@ const Subject = require("../models/Subject");
 const { default: mongoose } = require("mongoose");
 const Teacher = require("../models/Teacher");
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
   console.log("📌 CREATE GRADE BODY:", req.body);
 
   try {
@@ -118,7 +119,7 @@ router.get("/subjects/:gradeId", async (req, res) => {
   }
 });
 
-router.put("/:id", async (req, res) => {
+router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   console.log("📌 UPDATE GRADE:", req.params.id);
   console.log("📌 BODY:", req.body);
 
@@ -155,7 +156,7 @@ router.put("/:id", async (req, res) => {
  * DELETE /grades/:id
  * ---------------------------------------
  */
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", ...authMiddleware.adminOnly, async (req, res) => {
   console.log("📌 DELETE GRADE:", req.params.id);
 
   try {
@@ -180,7 +181,7 @@ router.delete("/:id", async (req, res) => {
   }
 });
 
-router.get("/teachers/all", async (req, res) => {
+router.get("/teachers/all", authMiddleware, async (req, res) => {
   try {
     const teachers = await Teacher.find().select("firstName lastName email"); // only select necessary fields
     return res.status(200).json({

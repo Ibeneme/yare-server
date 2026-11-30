@@ -1,8 +1,6 @@
 // routes/users.js
 const express = require("express");
 const router = express.Router();
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 const Teacher = require("../models/Teacher");
 const Student = require("../models/Student");
 const Parent = require("../models/Parent");
@@ -10,10 +8,15 @@ const Admin = require("../models/Admin");
 const Course = require("../models/Course");
 const Class = require("../models/Class");
 const LessonFee = require("../models/LessonFee");
-const Otp = require("../models/Otp");
 const sendEmail = require("../services/mail.service");
-const { generateToken } = require("../services/token.service");
+const { generateResetToken, verifyResetToken, bearer } = require("../services/token.service");
+const { issueSession, revokeAllForUser } = require("../services/session.service");
+const { createOtp, verifyOtp, consumeOtp } = require("../services/otp.service");
+const generatePassword = require("../services/password.service");
 const authMiddleware = require("../middlewares/auth.middleware");
+const { createWithUsername, releaseUsernames, normalizeUsername, usernameProblem } = require("../services/username.service");
+const { identifierQuery } = require("../services/pin.service");
+const { touch } = require("../services/activity.service");
 
 // Email Templates
 const getParentEmailTemplate = require("../templates/parentWelcomeEmail");
@@ -49,9 +52,36 @@ const canAccessProfile = async (req, res, next) => {
   }
 };
 
+const str = (v) => (typeof v === "string" ? v : "");
+const normEmail = (v) => str(v).toLowerCase().trim();
+const SIGN_IN_TYPES = ["student", "parent", "teacher", "admin"];
+/** Same answer whether or not the account exists, so the API can't be used to discover emails. */
+const GENERIC_CODE_SENT = "If an account exists for that email, we've sent a 6-digit code.";
+
+/** Fields that are never taken from a request body (identity and security state). */
+const IDENTITY_FIELDS = ["username", "schoolId", "pinHash", "quickPinEnabled", "pinSetAt", "pinFailedCount", "pinLockedUntil", "avatarConfig", "teenAvatar"];
+
+/**
+ * Creates a child account with the requested username, or without one if it was taken in the
+ * meantime (the parent has already verified their code, so registration shouldn't fail over it).
+ */
+const createChildAccount = async (rawUsername, create) => {
+  const wanted = badUsername(rawUsername) ? "" : rawUsername;
+  try {
+    return await createWithUsername(wanted, "student", create);
+  } catch (e) {
+    if (e.status === 409) return createWithUsername("", "student", create);
+    throw e;
+  }
+};
+
+/** 400 with a clear message when an optional username was sent but isn't valid. */
+const badUsername = (raw) => (normalizeUsername(raw) ? usernameProblem(raw) : null);
+const usernameError = (res, e) => res.status(e.status || 400).json({ success: false, message: e.message, field: "username" });
+
 // Helper: Resolve Model by userType
 const getModelByUserType = (userType) => {
-  switch (userType.toLowerCase()) {
+  switch (str(userType).toLowerCase()) {
     case "teacher":
       return { model: Teacher, label: "Teacher" };
     case "student":
@@ -68,92 +98,49 @@ const getModelByUserType = (userType) => {
 };
 
 router.post("/register-parent", async (req, res) => {
-  const { firstName, lastName, email, phoneNumber, password } = req.body;
-
-  console.log("STEP 1: Register/Resend OTP Request:", { email });
-
-  // === VALIDATE INPUT ===
-  if (!email) {
-    return res
-      .status(400)
-      .json({ success: false, message: "Email is required" });
+  const { firstName, lastName, phoneNumber, password } = req.body;
+  const email = normEmail(req.body.email);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ success: false, message: "A valid email is required" });
   }
-
   // Only validate other fields if registering (not resending)
   const isRegistering = firstName || lastName || phoneNumber || password;
-
   if (isRegistering) {
-    if (!firstName || !lastName || !phoneNumber || !password) {
-      return res
-        .status(400)
-        .json({ success: false, message: "All fields required" });
+    if (!str(firstName) || !str(lastName) || !str(phoneNumber) || !str(password)) {
+      return res.status(400).json({ success: false, message: "All fields required" });
     }
     if (password.length < 8) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Password must be 8+ characters" });
+      return res.status(400).json({ success: false, message: "Password must be 8+ characters" });
     }
   }
-
   try {
-    let parent;
+    let parent = await Parent.findOne({ email });
     let isNewParent = false;
-
-    // === CHECK IF PARENT EXISTS ===
-    const existing = await Parent.findOne({ email });
-
-    if (existing) {
-      parent = existing;
-      console.log("Parent already exists. Resending OTP...");
-    } else {
+    if (!parent) {
       if (!isRegistering) {
-        return res.status(400).json({
-          success: false,
-          message: "Parent not found. Please register first.",
-        });
+        return res.status(400).json({ success: false, message: "Parent not found. Please register first." });
       }
-
-      // Hash password
-      //const passwordHash = await bcrypt.hash(password, 12);
-
-      // Create new parent
-      parent = new Parent({
-        firstName,
-        lastName,
-        email,
-        phoneNumber,
-        password,
-      });
-      await parent.save();
+      const problem = badUsername(req.body.username);
+      if (problem) return res.status(400).json({ success: false, message: problem, field: "username" });
+      try {
+        parent = await createWithUsername(req.body.username, "parent", (_id, username) =>
+          new Parent({ _id, username, firstName: str(firstName), lastName: str(lastName), email, phoneNumber: str(phoneNumber), password }).save(),
+        );
+      } catch (e) {
+        if (e.status === 409) return usernameError(res, e);
+        throw e;
+      }
       isNewParent = true;
-      console.log("New parent created:", parent._id);
     }
-
-    // === GENERATE & SAVE OTP ===
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-
-    await Otp.findOneAndUpdate(
-      { email },
-      { otp: otp, createdAt: new Date() },
-      { upsert: true, new: true },
-    );
-
-    // === SEND OTP EMAIL ===
-    const displayName = parent.firstName || "there";
-
+    const otp = await createOtp({ email, purpose: "register", userType: "parent" });
     await sendEmail(
       email,
       "Your Yare OTP – Complete Registration",
-      otpEmail({ displayName, isNewParent, otp }), // <-- FIX HERE
+      otpEmail({ displayName: parent.firstName || "there", isNewParent, otp }),
     );
-
-    console.log(`OTP sent to: ${email} (${isNewParent ? "New" : "Existing"})`);
-
     return res.status(200).json({
       success: true,
-      message: isNewParent
-        ? "OTP sent to email. Check your inbox."
-        : "OTP resent successfully. Check your email.",
+      message: isNewParent ? "OTP sent to email. Check your inbox." : "OTP resent successfully. Check your email.",
       data: { parentId: parent._id },
     });
   } catch (err) {
@@ -165,8 +152,9 @@ router.post("/register-parent", async (req, res) => {
 // === PUBLIC STUDENT SELF-SIGNUP (no parent required; a parent can be linked later) ===
 router.post("/signup/student", async (req, res) => {
   try {
-    const { firstName, lastName, email, password, gradeId } = req.body;
-    if (!firstName || !lastName || !email || !password) {
+    const { firstName, lastName, password, gradeId } = req.body;
+    const email = normEmail(req.body.email);
+    if (!str(firstName) || !str(lastName) || !email || !str(password)) {
       return res
         .status(400)
         .json({
@@ -191,18 +179,22 @@ router.post("/signup/student", async (req, res) => {
           message: "An account with this email already exists",
         });
     }
-    const student = await Student.create({
-      firstName,
-      lastName,
-      email: normalized,
-      password,
-      gradeId: gradeId || null,
-    });
+    const problem = badUsername(req.body.username);
+    if (problem) return res.status(400).json({ success: false, message: problem, field: "username" });
+    let student;
+    try {
+      student = await createWithUsername(req.body.username, "student", (_id, username) =>
+        Student.create({ _id, username, firstName, lastName, email: normalized, password, gradeId: gradeId || null }),
+      );
+    } catch (e) {
+      if (e.status === 409) return usernameError(res, e);
+      throw e;
+    }
     return res.status(201).json({
       success: true,
       message: "Account created",
-      data: { _id: student._id, email: student.email, firstName, lastName },
-      token: generateToken(student._id, "student"),
+      data: { _id: student._id, email: student.email, firstName, lastName, username: student.username || null, schoolId: student.schoolId || null },
+      token: await issueSession(req, res, { id: student._id, userType: "student" }),
     });
   } catch (err) {
     console.error("student signup error:", err.message);
@@ -211,35 +203,25 @@ router.post("/signup/student", async (req, res) => {
 });
 
 router.post("/register-students", async (req, res) => {
-  const { email, otp, students } = req.body;
+  const { otp, students } = req.body;
+  const email = normEmail(req.body.email);
 
-  console.log("STEP 2: Verify OTP & Create Students:", {
-    email,
-    students: students?.length,
-  });
 
   if (!email || !otp || !Array.isArray(students) || students.length === 0) {
     return res.status(400).json({ success: false, message: "Invalid request" });
   }
 
   try {
-    // 1. Verify OTP
-    const otpRecord = await Otp.findOne({ email });
-    if (!otpRecord) {
-      return res.status(400).json({ success: false, message: "OTP not found" });
+    // 1. Verify the registration code (hashed, attempt-limited, single use)
+    let otpRecord;
+    try {
+      otpRecord = await verifyOtp({ email: normEmail(email), purpose: "register", userType: "parent", code: otp });
+    } catch (e) {
+      return res.status(e.status || 400).json({ success: false, message: e.message });
     }
-
-    // Direct comparison (no bcrypt)
-    if (otp !== otpRecord.otp) {
-      return res.status(400).json({ success: false, message: "Invalid OTP" });
+    if (!(await consumeOtp(otpRecord._id))) {
+      return res.status(400).json({ success: false, message: "Invalid or expired code" });
     }
-
-    const now = new Date();
-    if (now.getTime() - otpRecord.createdAt.getTime() > 30 * 60 * 1000) {
-      await Otp.deleteOne({ email });
-      return res.status(400).json({ success: false, message: "OTP expired" });
-    }
-
     // 2. Create or get Parent
     let parent = await Parent.findOne({ email });
 
@@ -251,7 +233,7 @@ router.post("/register-students", async (req, res) => {
         "",
       ];
 
-      const parentPassword = Math.random().toString(36).slice(-8);
+      const parentPassword = generatePassword();
 
       parent = await Parent.create({
         firstName,
@@ -272,16 +254,20 @@ router.post("/register-students", async (req, res) => {
 
     for (let i = 0; i < students.length; i++) {
       const s = students[i];
-      const studentPassword = Math.random().toString(36).slice(-8);
+      const studentPassword = generatePassword();
 
-      const newStudent = await Student.create({
-        firstName: s.firstName,
-        lastName: s.lastName,
-        email: s.email,
-        password: studentPassword, // will be hashed automatically
-        parentId: parent._id,
-        userType: "student",
-      });
+      const newStudent = await createChildAccount(s.username, (_id, username) =>
+        Student.create({
+          _id,
+          username,
+          firstName: s.firstName,
+          lastName: s.lastName,
+          email: s.email,
+          password: studentPassword, // will be hashed automatically
+          parentId: parent._id,
+          userType: "student",
+        }),
+      );
 
       createdStudents.push(newStudent._id);
       studentCredentials.push({
@@ -295,8 +281,6 @@ router.post("/register-students", async (req, res) => {
     parent.children = createdStudents;
     await parent.save();
 
-    // 5. Delete OTP
-    await Otp.deleteOne({ email });
 
     // 6. Send Emails
     const parentPasswordToSend = "******"; // hide password in prod
@@ -342,12 +326,9 @@ router.post("/register-students", async (req, res) => {
 });
 
 router.post("/register-students-array", async (req, res) => {
-  const { email, otp, students } = req.body;
+  const { otp, students } = req.body;
+  const email = normEmail(req.body.email);
 
-  console.log("STEP 1: Request received", {
-    email,
-    newStudentsCount: students?.length || 0,
-  });
 
   if (!email || !otp || !Array.isArray(students) || students.length === 0) {
     return res
@@ -356,18 +337,16 @@ router.post("/register-students-array", async (req, res) => {
   }
 
   try {
-    const otpRecord = await Otp.findOne({ email });
-    if (!otpRecord)
-      return res.status(400).json({ success: false, message: "OTP not found" });
-    if (otp !== otpRecord.otp)
-      return res.status(400).json({ success: false, message: "Invalid OTP" });
-
-    const now = Date.now();
-    if (now - otpRecord.createdAt.getTime() > 30 * 60 * 1000) {
-      await Otp.deleteOne({ email });
-      return res.status(400).json({ success: false, message: "OTP expired" });
+    // Verify the registration code (hashed, attempt-limited, single use)
+    let otpRecord;
+    try {
+      otpRecord = await verifyOtp({ email: normEmail(email), purpose: "register", userType: "parent", code: otp });
+    } catch (e) {
+      return res.status(e.status || 400).json({ success: false, message: e.message });
     }
-
+    if (!(await consumeOtp(otpRecord._id))) {
+      return res.status(400).json({ success: false, message: "Invalid or expired code" });
+    }
     // ------------------------
     // 3. Get or create Parent
     // ------------------------
@@ -377,7 +356,7 @@ router.post("/register-students-array", async (req, res) => {
       const [first] = students;
       const [firstName = "Parent", lastName = ""] =
         first.parentName?.split(" ") || [];
-      const parentPassword = Math.random().toString(36).slice(-8);
+      const parentPassword = generatePassword();
 
       parent = await Parent.create({
         firstName,
@@ -413,22 +392,26 @@ router.post("/register-students-array", async (req, res) => {
     for (const s of students) {
       const lowered = s.email.toLowerCase();
       if (existingEmails.has(lowered)) {
-        console.log(`Skipping duplicate email ${s.email}`);
+        // already a child on this account: skip
         continue;
       }
 
-      const studentPassword = Math.random().toString(36).slice(-8);
-      const newStudent = await Student.create({
-        firstName: s.firstName,
-        lastName: s.lastName || "",
-        email: s.email,
-        password: studentPassword,
-        phone: s.phone || "",
-        gradeId: s.class || "",
-        subjects: s.subjects || [],
-        parentId: parent._id,
-        userType: "student",
-      });
+      const studentPassword = generatePassword();
+      const newStudent = await createChildAccount(s.username, (_id, username) =>
+        Student.create({
+          _id,
+          username,
+          firstName: s.firstName,
+          lastName: s.lastName || "",
+          email: s.email,
+          password: studentPassword,
+          phone: s.phone || "",
+          gradeId: s.class || s.gradeId || "",
+          subjects: s.subjects || [],
+          parentId: parent._id,
+          userType: "student",
+        }),
+      );
 
       createdStudentIds.push(newStudent._id.toString());
       newStudentCredentials.push({
@@ -447,11 +430,6 @@ router.post("/register-students-array", async (req, res) => {
       ...createdStudentIds,
     ];
     await parent.save();
-
-    // ------------------------
-    // 7. Clean OTP
-    // ------------------------
-    await Otp.deleteOne({ email });
 
     // ------------------------
     // 8. Send welcome emails
@@ -509,77 +487,45 @@ router.post("/register-students-array", async (req, res) => {
 });
 
 router.post("/auth/signin", async (req, res) => {
-  const { userType, email, password } = req.body;
-  console.log("SIGNIN START:", { userType, email, password });
-
+  const userType = str(req.body.userType).toLowerCase();
+  const email = normEmail(req.body.email);
+  const password = str(req.body.password);
+  // Anyone may sign in with their email, username or school/user ID.
+  const lookup = identifierQuery(req.body.email) || { email };
   if (!userType || !email || !password) {
-    console.log("MISSING FIELDS:", { userType, email, password });
-    return res
-      .status(400)
-      .json({ success: false, message: "Missing required fields" });
+    return res.status(400).json({ success: false, message: "Missing required fields" });
   }
-
-  const resolved = getModelByUserType(userType);
-  console.log("MODEL RESOLVED:", resolved?.label);
-
-  if (!resolved) {
-    console.log("INVALID USER TYPE:", userType);
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid user type" });
-  }
+  const resolved = SIGN_IN_TYPES.includes(userType) ? getModelByUserType(userType) : null;
+  if (!resolved) return res.status(400).json({ success: false, message: "Invalid user type" });
 
   try {
-    // Find user using resolved.model
-    const user = await resolved.model.findOne({ email });
-    console.log("USER FETCHED:", user ? user._id : null);
-
-    if (!user) {
-      console.log("USER NOT FOUND FOR EMAIL:", email);
-      return res
-        .status(404)
-        .json({ success: false, message: "User not found" });
+    const user = await resolved.model.findOne(lookup).select("+password");
+    // Same response for unknown email and wrong password (no account discovery).
+    const ok = user && !user.isDeleted && (await user.matchPassword(password));
+    if (!ok) {
+      return res.status(401).json({
+        success: false,
+        message: "Those details don't match. Check your email, username or ID and password.",
+      });
+    }
+    if (user.isSuspended) {
+      return res.status(403).json({ success: false, message: "This account has been suspended. Please contact support." });
     }
 
-    // Password check
-    const match = await user.matchPassword(password);
-    console.log("PASSWORD MATCH:", match);
+    const role = userType === "admin" ? user.role || "admin" : userType;
+    const token = await issueSession(req, res, { id: user._id, userType, role });
+    touch({ id: String(user._id), userType }, req);
 
-    if (!match) {
-      console.log("INVALID PASSWORD for user:", email);
-      return res
-        .status(401)
-        .json({ success: false, message: "Invalid credentials" });
-    }
-
-    // Generate token
-    const token = generateToken(user._id, userType);
-    console.log("TOKEN GENERATED:", token);
-
-    // Clean user object
     const clean = user.toObject();
     delete clean.password;
     delete clean.__v;
-
-    // If parent, fetch children
-    if (userType.toLowerCase() === "parent") {
-      const children = await Student.find({ parentId: user._id }).lean();
-      clean.children = children.map((c) => {
-        delete c.password;
-        delete c.__v;
-        return c;
-      });
-      console.log("CHILDREN FETCHED:", clean.children.length);
+    if (userType === "parent") {
+      clean.children = await Student.find({ parentId: user._id }).select("-__v").lean();
     }
-
-    return res
-      .status(200)
-      .json({ success: true, message: "Login successful", data: clean, token });
+    return res.status(200).json({ success: true, message: "Login successful", data: clean, token });
   } catch (err) {
-    console.error("LOGIN ERROR:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Login failed", error: err.message });
+    console.error("LOGIN ERROR:", err.message);
+    return res.status(500).json({ success: false, message: "Login failed" });
   }
 });
 
@@ -632,7 +578,7 @@ router.post("/create", authMiddleware, async (req, res) => {
   }
 
   try {
-    const generatedPassword = Math.random().toString(36).slice(-8);
+    const generatedPassword = generatePassword();
 
     // The models hash the password in a pre-save hook, so pass it in plain.
     // (Hashing here as well double-hashed it and the emailed password never worked.)
@@ -643,6 +589,9 @@ router.post("/create", authMiddleware, async (req, res) => {
     };
     delete userData.role;
     delete userData.userType;
+    IDENTITY_FIELDS.forEach((k) => delete userData[k]);
+    const usernameIssue = badUsername(req.body.username);
+    if (usernameIssue) return res.status(400).json({ success: false, message: usernameIssue, field: "username" });
     if (resolved.label !== "Course")
       userData.userType = resolved.label.toLowerCase();
 
@@ -668,7 +617,15 @@ router.post("/create", authMiddleware, async (req, res) => {
 
     if (resolved.label === "Student") userData.parentId = parentId;
 
-    const newUser = await resolved.model.create(userData);
+    let newUser;
+    try {
+      newUser = await createWithUsername(req.body.username, resolved.label.toLowerCase(), (_id, username) =>
+        resolved.model.create({ ...userData, _id, ...(username && { username }) }),
+      );
+    } catch (e) {
+      if (e.status === 409) return usernameError(res, e);
+      throw e;
+    }
     if (resolved.label === "Student" && parentId) {
       await Parent.findByIdAndUpdate(parentId, {
         $addToSet: { children: newUser._id },
@@ -724,12 +681,12 @@ router.post("/create", authMiddleware, async (req, res) => {
       </div>
       `,
     );
-    console.log("8. Account details email sent to:", email);
+
 
     return res.status(201).json({
       success: true,
       message: `${resolved.label} created successfully`,
-      data: { ...newUser.toObject(), password: undefined },
+      data: { ...newUser.toObject(), password: undefined, pinHash: undefined },
     });
   } catch (err) {
     console.error("❌ Error while creating user:", err.message);
@@ -751,8 +708,11 @@ router.post("/create", authMiddleware, async (req, res) => {
 });
 
 // === GET ALL USERS BY TYPE ===
-router.get("/all/:userType", authMiddleware, async (req, res) => {
+router.get("/all/:userType", ...authMiddleware.staffOnly, async (req, res) => {
   const { userType } = req.params;
+  if (req.user.userType === "teacher" && !["student", "parent", "teacher", "course"].includes(String(userType).toLowerCase())) {
+    return res.status(403).json({ success: false, message: "Not allowed" });
+  }
   const resolved = getModelByUserType(userType);
 
   if (!resolved)
@@ -939,7 +899,7 @@ router.put(
   canAccessProfile,
   async (req, res) => {
     const { userType, id } = req.params;
-    console.log("UPDATE START:", { userType, id, body: req.body });
+
 
     const actualType = userType === "superadmin" ? "admin" : userType;
     console.log("RESOLVED TYPE:", actualType);
@@ -975,10 +935,28 @@ router.put(
         "lessonFeeId",
         "parentId",
         "children",
+        // access, trial and payment state: changed only by payments or an admin
+        "enrollmentStatus",
+        "trialEndsAt",
+        "trialDays",
+        "subscriptionExpiredAt",
+        "expiryGraceEndsAt",
+        "adminGraceUntil",
+        "adminGraceDuration",
+        "adminGraceBy",
+        "adminGraceNote",
+        "feeReminderLastOn",
+        "feeReminderCount",
+        "readOnlyNotified",
+        "createdAt",
+        "updatedAt",
+        // identity: changed through /api/accounts/username and /api/accounts/pin only
+        ...IDENTITY_FIELDS,
       ];
+      const ADMIN_MAY_SET = ["isSuspended", "enrollmentStatus"];
       const callerIsAdmin = req.user.userType === "admin";
       PROTECTED.forEach((k) => {
-        if (k === "isSuspended" && callerIsAdmin) return;
+        if (callerIsAdmin && ADMIN_MAY_SET.includes(k)) return;
         delete update[k];
       });
 
@@ -1036,153 +1014,88 @@ router.put(
 );
 
 router.post("/forgot-password", async (req, res) => {
-  const { userType, email } = req.body;
-  const resolved = getModelByUserType(userType);
-  if (!resolved)
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid user type" });
-
+  const userType = str(req.body.userType).toLowerCase();
+  const email = normEmail(req.body.email);
+  const resolved = SIGN_IN_TYPES.includes(userType) ? getModelByUserType(userType) : null;
+  if (!resolved || !email) return res.status(400).json({ success: false, message: "Email and account type are required" });
   try {
-    const user = await resolved.model.findOne({ email });
-    if (!user)
-      return res
-        .status(404)
-        .json({ success: false, message: "User not found" });
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await Otp.findOneAndUpdate(
-      { email },
-      { otp, createdAt: new Date() },
-      { upsert: true },
-    );
-
-    await sendEmail(
-      email,
-      "Yare OTP – Reset Password",
-      otpEmail({
-        displayName: user?.firstName || user?.name,
-        isNewParent: false,
-        otp,
-      }),
-    );
-
-    return res.status(200).json({ success: true, message: "OTP sent" });
+    const user = await resolved.model.findOne({ email }).select("firstName name isSuspended isDeleted").lean();
+    if (user && !user.isDeleted && !user.isSuspended) {
+      const otp = await createOtp({ email, purpose: "reset", userType });
+      await sendEmail(email, "Yare OTP – Reset Password", otpEmail({ displayName: user.firstName || user.name, isNewParent: false, otp }));
+    }
+    return res.status(200).json({ success: true, message: GENERIC_CODE_SENT });
   } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to send OTP" });
+    console.error("reset code error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to send code" });
   }
 });
 
 // === RESEND OTP ===
 router.post("/resend-otp", async (req, res) => {
-  const { userType, email } = req.body;
-  const resolved = getModelByUserType(userType);
-  if (!resolved)
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid user type" });
-
+  const userType = str(req.body.userType).toLowerCase();
+  const email = normEmail(req.body.email);
+  const resolved = SIGN_IN_TYPES.includes(userType) ? getModelByUserType(userType) : null;
+  if (!resolved || !email) return res.status(400).json({ success: false, message: "Email and account type are required" });
   try {
-    const user = await resolved.model.findOne({ email });
-    if (!user)
-      return res
-        .status(404)
-        .json({ success: false, message: "User not found" });
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await Otp.findOneAndUpdate(
-      { email },
-      { otp, createdAt: new Date() },
-      { upsert: true },
-    );
-
-    await sendEmail(
-      email,
-      "Yare OTP – Reset Password",
-      otpEmail({
-        displayName: user?.firstName || user?.name,
-        isNewParent: false,
-        otp,
-      }),
-    );
-
-    return res.status(200).json({ success: true, message: "OTP resent" });
+    const user = await resolved.model.findOne({ email }).select("firstName name isSuspended isDeleted").lean();
+    if (user && !user.isDeleted && !user.isSuspended) {
+      const otp = await createOtp({ email, purpose: "reset", userType });
+      await sendEmail(email, "Yare OTP – Reset Password", otpEmail({ displayName: user.firstName || user.name, isNewParent: false, otp }));
+    }
+    return res.status(200).json({ success: true, message: GENERIC_CODE_SENT });
   } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to resend" });
+    console.error("reset code error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to send code" });
   }
 });
 
 router.post("/verify-forgot-password", async (req, res) => {
-  const { email, otp } = req.body;
+  const email = normEmail(req.body.email);
+  const userType = str(req.body.userType).toLowerCase() || null; // older web builds don't send it
   try {
-    const record = await Otp.findOne({ email, otp });
-    if (!record)
-      return res.status(400).json({ success: false, message: "Invalid OTP" });
-
-    const expired = Date.now() - record.createdAt > 30 * 60 * 1000;
-    if (expired) {
-      await Otp.deleteOne({ email });
-      return res.status(400).json({ success: false, message: "OTP expired" });
-    }
-
-    const token = generateToken(email, "15m");
-    return res.status(200).json({ success: true, resetToken: token });
+    const record = await verifyOtp({ email, purpose: "reset", userType, code: req.body.otp });
+    const resetToken = generateResetToken({ email, userType: record.userType, otpId: record._id });
+    return res.status(200).json({ success: true, resetToken, userType: record.userType });
   } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Verification failed" });
+    if (err.status === 400) return res.status(400).json({ success: false, message: err.message });
+    console.error("verify reset code error:", err.message);
+    return res.status(500).json({ success: false, message: "Verification failed" });
   }
 });
 
 router.post("/reset-password", async (req, res) => {
-  const { userType, email, password } = req.body;
-
-  if (!userType || !email || !password) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing required fields",
-    });
+  const password = str(req.body.password);
+  if (password.length < 8) {
+    return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
   }
-
-  const resolved = getModelByUserType(userType);
-  if (!resolved) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid user type",
-    });
-  }
-
+  let claims;
   try {
-    const user = await resolved.model.findOne({ email });
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
+    claims = verifyResetToken(bearer(req));
+  } catch {
+    return res.status(401).json({ success: false, message: "Reset link expired or invalid. Please request a new code." });
+  }
+  // The token decides whose password changes, never the request body.
+  const bodyEmail = normEmail(req.body.email);
+  if (bodyEmail && bodyEmail !== claims.email) {
+    return res.status(401).json({ success: false, message: "Reset link expired or invalid. Please request a new code." });
+  }
+  const resolved = SIGN_IN_TYPES.includes(claims.userType) ? getModelByUserType(claims.userType) : null;
+  if (!resolved) return res.status(400).json({ success: false, message: "Invalid user type" });
+  try {
+    // Single use: the code record behind this token must still exist, and is deleted now.
+    if (!(await consumeOtp(claims.jti))) {
+      return res.status(401).json({ success: false, message: "Reset link already used. Please request a new code." });
     }
-
-    // ❗️ No hashing — save password directly
-    user.password = password;
-
+    const user = await resolved.model.findOne({ email: claims.email });
+    if (!user) return res.status(401).json({ success: false, message: "Reset link expired or invalid." });
+    user.password = password; // hashed by the model's pre-save hook
     await user.save();
-
-    // Remove OTP after success
-    await Otp.deleteOne({ email });
-
-    return res.status(200).json({
-      success: true,
-      message: "Password reset successful",
-    });
+    await revokeAllForUser(user._id, claims.userType, "password_changed"); // sign out every device
+    return res.status(200).json({ success: true, message: "Password reset successful" });
   } catch (err) {
-    console.error("Reset password error:", err);
-    return res.status(500).json({
-      success: false,
-      message: "Reset failed",
-    });
+    console.error("Reset password error:", err.message);
+    return res.status(500).json({ success: false, message: "Reset failed" });
   }
 });
 

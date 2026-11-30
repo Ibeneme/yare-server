@@ -164,11 +164,9 @@ const notifySubjectStakeholders = async ({
 // ======================================================
 // CREATE RESOURCE + SEND NOTIFICATIONS
 // ======================================================
-router.post("/add", async (req, res) => {
-  console.log("🔹 POST /add called");
+router.post("/add", ...authMiddleware.staffOnly, async (req, res) => {
   try {
     const { type, subjectId, title, description } = req.body;
-    console.log("📥 Request Body:", { type, subjectId, title, description });
 
     if (!type || !models[type]) {
       return res.status(400).json({ success: false, message: "Invalid type" });
@@ -208,6 +206,8 @@ router.post("/add", async (req, res) => {
       description,
     });
     const savedItem = await NewItem.save();
+    // Counts toward the teacher's Resource Builder badge.
+    require("../services/activity.service").recordResourceShared(req.user, savedItem._id);
 
     // 2. Send notifications + emails (non-blocking)
     // We fire and forget so the response is fast
@@ -235,7 +235,7 @@ router.post("/add", async (req, res) => {
 // ======================================================
 // GET BY TYPE AND SUBJECT
 // ======================================================
-router.post("/get", async (req, res) => {
+router.post("/get", authMiddleware, async (req, res) => {
   console.log("🔹 POST /get called");
   try {
     const { type, subjectId } = req.body;
@@ -259,7 +259,7 @@ router.post("/get", async (req, res) => {
 // ======================================================
 // UPDATE RESOURCE
 // ======================================================
-router.put("/update", async (req, res) => {
+router.put("/update", ...authMiddleware.staffOnly, async (req, res) => {
   console.log("🔹 PUT /update called");
   try {
     const { type, _id, title, description } = req.body;
@@ -289,7 +289,7 @@ router.put("/update", async (req, res) => {
 // ======================================================
 // DELETE RESOURCE
 // ======================================================
-router.delete("/delete", async (req, res) => {
+router.delete("/delete", ...authMiddleware.staffOnly, async (req, res) => {
   console.log("🔹 DELETE /delete called");
   try {
     const { type, _id } = req.body;

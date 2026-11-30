@@ -96,15 +96,21 @@ const addWard = async (req, res) => {
   const password = hasProvidedPassword
     ? rawPassword
     : crypto.randomBytes(6).toString("base64url");
-  const ward = await Student.create({
-    firstName,
-    lastName,
-    email: String(email).toLowerCase().trim(),
-    password,
-    parentId: req.user.id,
-    gradeId: gradeId || null,
-    subjects: subjectIds,
-  });
+  const { createWithUsername, normalizeUsername, usernameProblem } = require("../services/username.service");
+  if (normalizeUsername(body.username) && usernameProblem(body.username)) throw bad(usernameProblem(body.username));
+  const ward = await createWithUsername(body.username, "student", (_id, username) =>
+    Student.create({
+      _id,
+      ...(username && { username }),
+      firstName,
+      lastName,
+      email: String(email).toLowerCase().trim(),
+      password,
+      parentId: req.user.id,
+      gradeId: gradeId || null,
+      subjects: subjectIds,
+    }),
+  );
   await Parent.findByIdAndUpdate(req.user.id, {
     $addToSet: { children: ward._id },
   });
@@ -190,6 +196,7 @@ const removeWard = async (req, res) => {
     syncSubjectChildren(ward._id, ward.subjects, []),
   ]);
   await ward.deleteOne();
+  await require("../services/username.service").releaseUsernames(ward._id);
   res.json({ success: true, message: "Ward removed" });
 };
 

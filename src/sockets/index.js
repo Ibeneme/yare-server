@@ -4,7 +4,7 @@ const { registerClassroomSockets } = require("./classroom.socket");
 
 const initSockets = (httpServer) => {
   const io = new Server(httpServer, {
-    cors: { origin: CORS_ORIGINS.includes("*") ? "*" : CORS_ORIGINS, methods: ["GET", "POST"] },
+    cors: { origin: CORS_ORIGINS, methods: ["GET", "POST"], credentials: true },
     maxHttpBufferSize: 1e6,
   });
   registerClassroomSockets(io);

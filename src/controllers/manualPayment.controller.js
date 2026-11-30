@@ -253,6 +253,8 @@ const approve = async (req, res) => {
     payment.amount && studentIds.length ? Math.round((payment.amount / studentIds.length) * 100) / 100 : 0;
 
   for (const sid of studentIds) {
+    // Ranks: early renewal check happens before this payment replaces the current plan.
+    await require("../services/activity.service").recordPaymentTiming({ parentId: payment.parentId, studentId: sid, paidAt: now, ref: `manual-${payment._id}` });
     const patch = {
       enrollmentStatus: "enrolled",
       isPaid: true,

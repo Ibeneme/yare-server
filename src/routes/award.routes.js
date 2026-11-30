@@ -9,7 +9,7 @@ const authMiddleware = require("../middlewares/auth.middleware");
 const router = express.Router();
 
 
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.staffOnly, async (req, res) => {
   try {
     const { subjectId, studentId, teacherId, ...rest } = req.body;
 
@@ -104,7 +104,7 @@ router.get("/", authMiddleware, async (req, res) => {
 /* ============================================================
    📌 UPDATE AWARD
 ============================================================ */
-router.put("/:id", async (req, res) => {
+router.put("/:id", ...authMiddleware.staffOnly, async (req, res) => {
   try {
     const updatedAward = await Award.findByIdAndUpdate(
       req.params.id,
@@ -128,7 +128,7 @@ router.put("/:id", async (req, res) => {
 /* ============================================================
    📌 DELETE AWARD
 ============================================================ */
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", ...authMiddleware.staffOnly, async (req, res) => {
   try {
     const award = await Award.findByIdAndDelete(req.params.id);
 
@@ -142,7 +142,7 @@ router.delete("/:id", async (req, res) => {
   }
 });
 
-router.post("/by-subject", async (req, res) => {
+router.post("/by-subject", authMiddleware, async (req, res) => {
   try {
     const { subjectId } = req.body;
 

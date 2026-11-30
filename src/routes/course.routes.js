@@ -1,9 +1,10 @@
 const express = require("express");
 const router = express.Router();
+const authMiddleware = require("../middlewares/auth.middleware");
 const Course = require("../models/Course"); // Adjust path if needed
 
 // Create Course
-router.post("/", async (req, res) => {
+router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
   try {
     const { title, description, subscribedStudents, teacherIds } = req.body;
 
@@ -23,7 +24,7 @@ router.post("/", async (req, res) => {
 });
 
 // Get Single Course
-router.get("/:id", async (req, res) => {
+router.get("/:id", authMiddleware, async (req, res) => {
   try {
     const course = await Course.findById(req.params.id).populate(
       "subscribedStudents"
@@ -44,7 +45,7 @@ router.get("/:id", async (req, res) => {
 });
 
 // Get All Courses
-router.get("/", async (req, res) => {
+router.get("/", authMiddleware, async (req, res) => {
   try {
     const courses = await Course.find().populate("subscribedStudents");
     // .populate("teacherIds");

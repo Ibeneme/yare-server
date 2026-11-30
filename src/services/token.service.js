@@ -1,58 +1,90 @@
-// utils/token.js
 const jwt = require("jsonwebtoken");
+const { ACCESS_TOKEN_TTL } = require("../config/env");
 
 /**
- * Generates a signed JWT token with user ID and userType.
- * @param {string} id - User ID or unique identifier to encode.
- * @param {string} userType - The type of user (e.g., 'admin', 'teacher', 'student').
- * @param {string} [expiresIn] - Optional custom expiration time.
- * @returns {string} - Signed JWT token.
+ * Signed tokens. Every token is HS256-only with a fixed issuer, an audience per purpose and a
+ * `typ` claim, so a password-reset token can never be used as an access token (or the reverse).
+ * Long-lived sessions use opaque refresh tokens stored server-side (see session.service.js).
  */
-const generateToken = (id, userType, expiresIn, extraClaims = {}) => {
-  if (!process.env.JWT_SECRET) {
-    console.error("❌ JWT_SECRET is not defined in environment variables!");
-    throw new Error("Server configuration error: JWT_SECRET is missing.");
-  }
+const ALG = "HS256";
+const ISSUER = "yare-api";
+const AUD_ACCESS = "yare-web";
+const AUD_RESET = "yare-password-reset";
 
-  // Define custom token expiration rules based on userType if not explicitly passed
-  if (!expiresIn) {
-    switch (userType?.toLowerCase()) {
-      case "admin":
-      case "superadmin":
-        expiresIn = "8h"; // Shorter lifespan for high-privilege accounts
-        break;
-      case "teacher":
-        expiresIn = "12h";
-        break;
-      case "parent":
-      case "student":
-        expiresIn = "7d"; // Longer lifespan for convenience on client apps
-        break;
-      default:
-        expiresIn = "24h"; // Default fallback
-    }
-  }
+const secret = () => {
+  const s = process.env.JWT_SECRET;
+  if (!s) throw new Error("Server configuration error: JWT_SECRET is missing.");
+  return s;
+};
 
-  return jwt.sign({ id, userType, ...extraClaims }, process.env.JWT_SECRET, {
-    expiresIn,
+/** Refuses to boot in production with a short or placeholder secret. */
+const assertStrongSecret = (isProd) => {
+  const s = process.env.JWT_SECRET || "";
+  const weak = s.length < 32 || /^(secret|changeme|password|jwt|yare)/i.test(s);
+  if (!weak) return;
+  const msg = "JWT_SECRET must be at least 32 random characters (e.g. `openssl rand -base64 48`).";
+  if (isProd) throw new Error(msg);
+  console.warn(`[security] ${msg}`);
+};
+
+/**
+ * Short-lived access token (default 15 minutes).
+ * Claims: id, userType ("admin" | "teacher" | "student" | "parent"), role ("superadmin" for the
+ * Super Admin, otherwise the userType).
+ */
+const generateAccessToken = ({ id, userType, role }) =>
+  jwt.sign({ id: String(id), userType, role: role || userType, typ: "access" }, secret(), {
+    algorithm: ALG,
+    expiresIn: ACCESS_TOKEN_TTL,
+    issuer: ISSUER,
+    audience: AUD_ACCESS,
+    subject: String(id),
   });
+
+/** Verifies an access token: signature, algorithm, expiry, issuer, audience and type. Throws if invalid. */
+const verifyAccessToken = (token) => {
+  const d = jwt.verify(String(token || ""), secret(), { algorithms: [ALG], issuer: ISSUER, audience: AUD_ACCESS });
+  if (d.typ !== "access" || !d.id || !d.userType) throw new jwt.JsonWebTokenError("wrong token type");
+  return d;
 };
 
 /**
- * Verifies and decodes a JWT token.
- * @param {string} token - The token to verify.
- * @returns {{ id: string, userType: string }} - Decoded payload.
- * @throws {Error} - If token is invalid or expired.
+ * One-time password-reset token, issued only after the emailed code is verified.
+ * `jti` is the code record's id: the reset endpoint deletes that record, so the token works once.
  */
-const verifyToken = (token) => {
-  if (!process.env.JWT_SECRET) {
-    throw new Error("Server configuration error: JWT_SECRET is missing.");
-  }
+const generateResetToken = ({ email, userType, otpId }) =>
+  jwt.sign({ email, userType, typ: "pwreset" }, secret(), {
+    algorithm: ALG,
+    expiresIn: "15m",
+    issuer: ISSUER,
+    audience: AUD_RESET,
+    jwtid: String(otpId),
+  });
 
-  return jwt.verify(token, process.env.JWT_SECRET);
+const verifyResetToken = (token) => {
+  const d = jwt.verify(String(token || ""), secret(), { algorithms: [ALG], issuer: ISSUER, audience: AUD_RESET });
+  if (d.typ !== "pwreset" || !d.email || !d.userType || !d.jti) throw new jwt.JsonWebTokenError("wrong token type");
+  return d;
 };
+
+/** Reads "Authorization: Bearer <token>" (or null). */
+const bearer = (req) => {
+  const h = req.headers.authorization;
+  return h && h.startsWith("Bearer ") ? h.slice(7).trim() : null;
+};
+
+/**
+ * Kept for existing callers: routes that read the header themselves call verifyToken().
+ * It now accepts access tokens only.
+ */
+const verifyToken = verifyAccessToken;
 
 module.exports = {
-  generateToken,
+  generateAccessToken,
+  verifyAccessToken,
   verifyToken,
+  generateResetToken,
+  verifyResetToken,
+  bearer,
+  assertStrongSecret,
 };
