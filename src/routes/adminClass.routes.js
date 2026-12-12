@@ -490,6 +490,7 @@ router.post("/", authMiddleware, async (req, res) => {
       title,
       course,
       courseId,
+      subjectId: req.body.subjectId || courseId,
       teacherId,
       date: new Date(date),
       time,

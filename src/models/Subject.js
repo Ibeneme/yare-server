@@ -6,13 +6,15 @@ const subjectSchema = new mongoose.Schema(
     name: { type: String, required: true, trim: true },
     code: { type: String, unique: true, uppercase: true },
     description: { type: String },
-    gradeLevel: [
-      {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "Grade",
-        required: true,
-      },
-    ],
+    gradeLevel: {
+      type: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "Grade",
+        },
+      ],
+      default: [],
+    },
     isActive: { type: Boolean, default: true },
     children: [{ type: mongoose.Schema.Types.ObjectId, ref: "Student" }],
     teachers: [{ type: mongoose.Schema.Types.ObjectId, ref: "Teacher" }],

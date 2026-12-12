@@ -200,7 +200,7 @@ const hasActiveStudentsInClass = async (cls = {}) => {
     return activeCount > 0;
   }
 
-  // audience === "grade"
+  // audience === "general" or legacy "grade": all active students enrolled in this class's subject
   if (explicitIds.length > 0) {
     const activeCount = await Student.countDocuments({
       _id: { $in: explicitIds },
@@ -209,19 +209,28 @@ const hasActiveStudentsInClass = async (cls = {}) => {
     return activeCount > 0;
   }
 
-  const clsGradeId = extractIdString(cls.gradeId);
-  if (!isValidObjectId(clsGradeId)) return false;
+  const clsSubjectId = extractIdString(cls.subjectId);
+  if (isValidObjectId(clsSubjectId)) {
+    const subjectDoc = await Subject.findById(clsSubjectId).select("children").lean();
+    const subjectChildIds = normalizeIds(subjectDoc?.children || []);
+    const subjectStudentCount = await Student.countDocuments({
+      $and: [
+        {
+          $or: [
+            { subjects: clsSubjectId },
+            ...(subjectChildIds.length > 0 ? [{ _id: { $in: subjectChildIds } }] : []),
+          ],
+        },
+        notDeletedFilter(),
+      ],
+    });
+    return subjectStudentCount > 0;
+  }
 
-  const gradeStudentCount = await Student.countDocuments({
-    $and: [
-      { $or: [{ gradeId: clsGradeId }, { gradeLevel: clsGradeId }] },
-      notDeletedFilter(),
-    ],
-  });
-  return gradeStudentCount > 0;
+  return false;
 };
 
-// Check whether a specific student (with gradeId) is actually in `cls`
+// Check whether a specific student is actually in `cls`
 const isStudentInClass = async (cls = {}, student = {}) => {
   if (!cls || !student || isDocDeleted(student)) return false;
   const studentId = extractIdString(student._id);
@@ -229,7 +238,7 @@ const isStudentInClass = async (cls = {}, student = {}) => {
 
   const explicitIds = extractExplicitClassStudentIds(cls);
   const audience =
-    cls.audience || (explicitIds.length > 0 ? "students" : "grade");
+    cls.audience || (explicitIds.length > 0 ? "students" : "general");
 
   if (audience === "students") {
     return explicitIds.includes(studentId);
@@ -241,25 +250,23 @@ const isStudentInClass = async (cls = {}, student = {}) => {
     return groupStudentIds.includes(studentId);
   }
 
-  // audience === "grade": matches if explicit studentIds exist and include student,
-  // or if no explicit studentIds are set and the student is in the class's grade
+  // audience === "general" or legacy "grade": matches explicit studentIds if set,
+  // otherwise matches any student enrolled in this class's subject
   if (explicitIds.length > 0) {
     return explicitIds.includes(studentId);
   }
 
-  const clsGradeId = extractIdString(cls.gradeId);
-  const studentGradeId = extractIdString(student.gradeId);
-  const studentGradeLevels = Array.isArray(student.gradeLevel)
-    ? student.gradeLevel
-        .map((g) => extractIdString(g))
-        .filter((id) => isValidObjectId(id))
+  const clsSubjectId = extractIdString(cls.subjectId);
+  if (!isValidObjectId(clsSubjectId)) return false;
+
+  const studentSubjectIds = Array.isArray(student.subjects)
+    ? student.subjects.map((s) => extractIdString(s)).filter(Boolean)
     : [];
+  if (studentSubjectIds.includes(clsSubjectId)) return true;
 
-  if (!clsGradeId) return false;
-  if (studentGradeId && studentGradeId === clsGradeId) return true;
-  if (studentGradeLevels.includes(clsGradeId)) return true;
-
-  return false;
+  const subjectDoc = await Subject.findById(clsSubjectId).select("children").lean();
+  const subjectChildIds = normalizeIds(subjectDoc?.children || []);
+  return subjectChildIds.includes(studentId);
 };
 
 // Enrich student documents with readable grade info and clean fields
@@ -332,7 +339,7 @@ const formatStudentDetails = async (students = []) => {
   });
 };
 
-// Utility function to map gradeLevel to structured grades and exclude deleted teachers
+// Exclude deleted teachers; subjects are not linked to grades
 const mapGrades = (subjects) => {
   return subjects.map((sub) => {
     const obj =
@@ -340,15 +347,11 @@ const mapGrades = (subjects) => {
     const activeTeachers = Array.isArray(obj.teachers)
       ? obj.teachers.filter((t) => !isDocDeleted(t))
       : obj.teachers;
-    const grades = (obj.gradeLevel || []).map((g) => ({
-      id: g._id,
-      title: g.title,
-      description: g.description || "",
-    }));
     return {
       ...obj,
       ...(Array.isArray(activeTeachers) ? { teachers: activeTeachers } : {}),
-      grades,
+      gradeLevel: [],
+      grades: [],
     };
   });
 };
@@ -446,7 +449,7 @@ const getStudentsForClassDoc = async (
       : combined;
   }
 
-  // audience === "grade"
+  // audience === "general" or legacy "grade": all active students enrolled in this class's subject
   if (explicitIds.length > 0) {
     const missingIds = explicitIds.filter((id) => !fallbackMap.has(id));
     let fetchedMissing = [];
@@ -469,18 +472,31 @@ const getStudentsForClassDoc = async (
       : combined;
   }
 
-  const gradeIdStr = extractIdString(cls.gradeId);
-  if (isValidObjectId(gradeIdStr)) {
-    const gradeDocs = await Student.find({
+  if (activeFallbacks.length > 0) {
+    return onlySubscribed
+      ? activeFallbacks.filter((st) => st.isSubscribed !== false && !isDocDeleted(st))
+      : activeFallbacks;
+  }
+
+  const clsSubjectId = extractIdString(cls.subjectId);
+  if (isValidObjectId(clsSubjectId)) {
+    const subjectDoc = await Subject.findById(clsSubjectId).select("children").lean();
+    const subjectChildIds = normalizeIds(subjectDoc?.children || []);
+    const subjectDocs = await Student.find({
       $and: [
-        { $or: [{ gradeId: gradeIdStr }, { gradeLevel: gradeIdStr }] },
+        {
+          $or: [
+            { subjects: clsSubjectId },
+            ...(subjectChildIds.length > 0 ? [{ _id: { $in: subjectChildIds } }] : []),
+          ],
+        },
         notDeletedFilter(),
         ...(onlySubscribed ? [{ isSubscribed: true }] : []),
       ],
     })
       .select(STUDENT_DETAIL_FIELDS)
       .lean();
-    return formatStudentDetails(gradeDocs);
+    return formatStudentDetails(subjectDocs);
   }
 
   return [];
@@ -499,7 +515,7 @@ const getAssignedStudentsForSubject = async (
     const cleanClassId = extractIdString(classId);
     if (!isValidObjectId(cleanClassId)) return [];
     const cls = await Class.findById(cleanClassId)
-      .select("studentIds student students audience gradeId groupIds")
+      .select("subjectId studentIds student students audience gradeId groupIds")
       .lean();
     if (!cls) return [];
     return getStudentsForClassDoc(cls, [], { onlySubscribed });
@@ -1116,10 +1132,18 @@ router.delete("/:id/students/:studentId", requireAdmin, (req, res) =>
 // -------------------- CREATE SUBJECT --------------------
 router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
   try {
-    const { name, code, description, gradeLevel, isActive, teachers } =
-      req.body;
+    const { name, code, description, isActive, teachers } = req.body;
+    const cleanName = typeof name === "string" ? name.trim() : "";
+    const cleanCode = typeof code === "string" ? code.trim().toUpperCase() : "";
 
-    const existing = await Subject.findOne({ code });
+    if (!cleanName || !cleanCode) {
+      return res.status(400).json({
+        success: false,
+        message: "Subject name and code are required",
+      });
+    }
+
+    const existing = await Subject.findOne({ code: cleanCode });
     if (existing) {
       return res.status(400).json({
         success: false,
@@ -1127,16 +1151,18 @@ router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
       });
     }
 
-    let newSubject = await Subject.create({
-      name,
-      code,
-      description,
-      gradeLevel,
-      isActive,
-      teachers: Array.isArray(teachers) ? teachers : [],
+    const normalizedTeachers = Array.isArray(teachers) ? normalizeIds(teachers) : [];
+
+    const newSubject = await Subject.create({
+      name: cleanName,
+      code: cleanCode,
+      description: typeof description === "string" ? description.trim() : undefined,
+      gradeLevel: [],
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
+      teachers: normalizedTeachers,
     });
 
-    newSubject = await newSubject.populate("gradeLevel", "title description");
+    publicCache = { at: 0, data: null };
 
     return res.status(201).json({
       success: true,
@@ -1144,6 +1170,18 @@ router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
       data: mapGrades([newSubject])[0],
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        message: "Subject code already exists",
+      });
+    }
+    if (err?.name === "ValidationError") {
+      return res.status(400).json({
+        success: false,
+        message: err.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to create subject",
@@ -1175,7 +1213,7 @@ router.get("/public", async (req, res) => {
           name: sub.name,
           code: sub.code || null,
           description: sub.description || "",
-          grades: (sub.gradeLevel || []).filter(Boolean).map((g) => g.title).filter(Boolean),
+          grades: [],
           teacherCount: (sub.teachers || []).length,
           classCount: (sub.classes || []).length,
         })),
@@ -1573,6 +1611,21 @@ router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
     }
 
     let updateData = { ...req.body };
+    delete updateData.gradeLevel;
+    delete updateData.grades;
+    if (typeof updateData.name === "string") {
+      updateData.name = updateData.name.trim();
+    }
+    if (typeof updateData.code === "string") {
+      updateData.code = updateData.code.trim().toUpperCase();
+      const dup = await Subject.findOne({ code: updateData.code, _id: { $ne: subjectId } }).lean();
+      if (dup) {
+        return res.status(400).json({
+          success: false,
+          message: "Subject code already exists",
+        });
+      }
+    }
     let removedTeacherIds = [];
 
     if (Array.isArray(teachers)) {
@@ -1588,6 +1641,8 @@ router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
       new: true,
       runValidators: true,
     });
+
+    publicCache = { at: 0, data: null };
 
     if (
       removedTeacherIds.length > 0 &&
@@ -1633,6 +1688,8 @@ router.delete("/:id", ...authMiddleware.adminOnly, async (req, res) => {
         message: "Subject not found",
       });
     }
+
+    publicCache = { at: 0, data: null };
 
     return res.status(200).json({
       success: true,

@@ -92,13 +92,10 @@ router.get("/subjects/:gradeId", async (req, res) => {
       });
     }
 
-    // Find subjects where gradeLevel array contains gradeId
-    const subjects = await Subject.find({
-      gradeLevel: gradeId,
-    })
-      .populate("gradeLevel", "title description")
+    // Grades are not linked to subjects; return all active subjects for compatibility
+    const subjects = await Subject.find({ isActive: { $ne: false } })
       .populate("teachers", "firstName lastName email")
-      .populate("classes", "name gradeLevel");
+      .populate("classes", "name title");
 
     console.log("📌 SUBJECTS FOUND:", subjects.length);
 

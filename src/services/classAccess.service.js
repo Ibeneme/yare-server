@@ -24,7 +24,10 @@ const getClassAccess = async ({ userId, userType, classId }) => {
   const base = { allowed: true, cls, live: isLiveNow(cls) };
   if (userType === "admin") return { ...base, role: "admin", isHost: true };
   if (userType === "teacher") {
-    return String(cls.teacherId) === String(userId) ? { ...base, role: "teacher", isHost: true } : deny;
+    const isAssigned =
+      String(cls.teacherId || "") === String(userId) ||
+      (Array.isArray(cls.teacherIds) && cls.teacherIds.map(String).includes(String(userId)));
+    return isAssigned ? { ...base, role: "teacher", isHost: true } : deny;
   }
   const roster = await resolveStudentIds(cls);
   if (userType === "student") {
@@ -43,7 +46,9 @@ const getClassAccess = async ({ userId, userType, classId }) => {
 /** Classes the caller is allowed to see/join. */
 const listAccessibleClasses = async ({ userId, userType }) => {
   if (userType === "admin") return Class.find().populate("subjectId", "name").lean();
-  if (userType === "teacher") return Class.find({ teacherId: userId }).populate("subjectId", "name").lean();
+  if (userType === "teacher") {
+    return Class.find({ $or: [{ teacherId: userId }, { teacherIds: userId }] }).populate("subjectId", "name").lean();
+  }
 
   let studentIds = [];
   if (userType === "student") studentIds = [String(userId)];

@@ -5,16 +5,19 @@ const Grade = require("../models/Grade");
 
 // CREATE grade
 router.post("/", ...authMiddleware.adminOnly, async (req, res) => {
-  const { title, description } = req.body;
+  const { title, description = "" } = req.body;
 
-  if (!title || !description) {
+  if (!title || !String(title).trim()) {
     return res
       .status(400)
-      .json({ success: false, message: "Title and description are required." });
+      .json({ success: false, message: "Title is required." });
   }
 
   try {
-    const newGrade = new Grade({ title, description });
+    const newGrade = new Grade({
+      title: String(title).trim(),
+      description: String(description || "").trim(),
+    });
     await newGrade.save();
     return res.status(201).json({
       success: true,
@@ -66,19 +69,22 @@ router.get("/:id", authMiddleware, async (req, res) => {
 
 // UPDATE grade
 router.put("/:id", ...authMiddleware.adminOnly, async (req, res) => {
-  const { title, description } = req.body;
+  const { title, description = "" } = req.body;
 
-  if (!title || !description) {
+  if (!title || !String(title).trim()) {
     return res.status(400).json({
       success: false,
-      message: "Title and description are required for update.",
+      message: "Title is required for update.",
     });
   }
 
   try {
     const updatedGrade = await Grade.findByIdAndUpdate(
       req.params.id,
-      { title, description },
+      {
+        title: String(title).trim(),
+        description: String(description || "").trim(),
+      },
       { new: true, runValidators: true }
     );
 

@@ -970,6 +970,11 @@ router.put(
         console.log("LANGUAGES UPDATED:", update.languages);
       }
 
+      const prevStudent =
+        actualType === "student" && Array.isArray(update.subjects)
+          ? await Student.findById(id).select("subjects").lean()
+          : null;
+
       const updated = await resolved.model.findByIdAndUpdate(id, update, {
         new: true,
         runValidators: true,
@@ -980,6 +985,17 @@ router.put(
         return res
           .status(404)
           .json({ success: false, message: `${resolved.label} not found` });
+      }
+
+      if (actualType === "student" && Array.isArray(update.subjects)) {
+        const before = (prevStudent?.subjects || []).map(String);
+        const after = update.subjects.map(String);
+        const removed = before.filter((x) => !after.includes(x));
+        const added = after.filter((x) => !before.includes(x));
+        await Promise.all([
+          removed.length && Subject.updateMany({ _id: { $in: removed } }, { $pull: { children: updated._id } }),
+          added.length && Subject.updateMany({ _id: { $in: added } }, { $addToSet: { children: updated._id } }),
+        ]);
       }
 
       console.log("UPDATE SUCCESSFUL FOR ID:", id);

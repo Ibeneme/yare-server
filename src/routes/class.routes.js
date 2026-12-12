@@ -10,6 +10,7 @@ const LessonFee = require("../models/LessonFee");
 const { verifyToken } = require("../services/token.service");
 const authMiddleware = require("../middlewares/auth.middleware");
 const adminOnly = [authMiddleware, authMiddleware.requireRoles("admin")];
+const staffOnly = authMiddleware.staffOnly;
 const Grade = require("../models/Grade");
 const createAndSendNotification = require("../services/notification.service");
 
@@ -491,10 +492,10 @@ const resolveStudentIdsFromGroups = async (groupIds = []) => {
 };
 
 // Derived strictly from fields that exist in ClassSchema:
-// audience === "grade" => "general"
+// audience === "general" or legacy "grade" => "general"
 // audience === "students" or "groups" (or non-empty studentIds/groupIds) => "specific"
 const getEffectiveScope = (cls) => {
-  if (cls?.audience === "grade") {
+  if (cls?.audience === "general" || cls?.audience === "grade") {
     return "general";
   }
   const hasStudents =
@@ -520,9 +521,10 @@ const resolveAudience = (
   if (
     body.scope === "general" ||
     body.isGeneral === true ||
+    body.audience === "general" ||
     body.audience === "grade"
   ) {
-    return "grade";
+    return "general";
   }
   if (body.scope === "specific" || body.isGeneral === false) {
     return groupIds.length > 0 && targetStudentIds.length === 0
@@ -539,9 +541,9 @@ const resolveAudience = (
     return "students";
   }
   if (existing?.audience) {
-    return existing.audience;
+    return existing.audience === "grade" ? "general" : existing.audience;
   }
-  return "grade";
+  return "general";
 };
 
 // Returns true only if a class has at least one active, non-deleted student
@@ -572,7 +574,7 @@ const hasActiveStudentsInClass = async (cls = {}) => {
     return activeCount > 0;
   }
 
-  // audience === "grade"
+  // audience === "general" or legacy "grade": all active students enrolled in this class's subject
   if (explicitIds.length > 0) {
     const activeCount = await Student.countDocuments({
       _id: { $in: explicitIds },
@@ -581,19 +583,30 @@ const hasActiveStudentsInClass = async (cls = {}) => {
     return activeCount > 0;
   }
 
-  const clsGradeId = extractIdString(cls.gradeId);
-  if (!isValidObjectId(clsGradeId)) return false;
+  const clsSubjectId = extractIdString(cls.subjectId);
+  if (!isValidObjectId(clsSubjectId)) return false;
 
-  const gradeStudentCount = await Student.countDocuments({
+  const subjectDoc = await Subject.findById(clsSubjectId)
+    .select("children")
+    .lean();
+  const subjectChildIds = normalizeIds(subjectDoc?.children || []);
+  const subjectStudentCount = await Student.countDocuments({
     $and: [
-      { $or: [{ gradeId: clsGradeId }, { gradeLevel: clsGradeId }] },
+      {
+        $or: [
+          { subjects: clsSubjectId },
+          ...(subjectChildIds.length > 0
+            ? [{ _id: { $in: subjectChildIds } }]
+            : []),
+        ],
+      },
       notDeletedFilter(),
     ],
   });
-  return gradeStudentCount > 0;
+  return subjectStudentCount > 0;
 };
 
-// Check whether a specific student (with gradeId) is actually in `cls`
+// Check whether a specific student is actually in `cls`
 const isStudentInClass = async (cls = {}, student = {}) => {
   if (!cls || !student || isDocDeleted(student)) return false;
   const studentId = extractIdString(student._id || student);
@@ -613,24 +626,25 @@ const isStudentInClass = async (cls = {}, student = {}) => {
     return groupStudentIds.includes(studentId);
   }
 
-  // audience === "grade": matches explicit studentIds if set, otherwise matches student's grade
+  // audience === "general" or legacy "grade": matches explicit studentIds if set,
+  // otherwise matches any student enrolled in this class's subject
   if (explicitIds.length > 0) {
     return explicitIds.includes(studentId);
   }
 
-  const clsGradeId = extractIdString(cls.gradeId);
-  const studentGradeId = extractIdString(student.gradeId);
-  const studentGradeLevels = Array.isArray(student.gradeLevel)
-    ? student.gradeLevel
-        .map((g) => extractIdString(g))
-        .filter((id) => isValidObjectId(id))
+  const clsSubjectId = extractIdString(cls.subjectId);
+  if (!isValidObjectId(clsSubjectId)) return false;
+
+  const studentSubjectIds = Array.isArray(student.subjects)
+    ? student.subjects.map((s) => extractIdString(s)).filter(Boolean)
     : [];
+  if (studentSubjectIds.includes(clsSubjectId)) return true;
 
-  if (!clsGradeId) return false;
-  if (studentGradeId && studentGradeId === clsGradeId) return true;
-  if (studentGradeLevels.includes(clsGradeId)) return true;
-
-  return false;
+  const subjectDoc = await Subject.findById(clsSubjectId)
+    .select("children")
+    .lean();
+  const subjectChildIds = normalizeIds(subjectDoc?.children || []);
+  return subjectChildIds.includes(studentId);
 };
 
 const decodeOptionalAuthUser = (req) => {
@@ -1304,7 +1318,7 @@ router.post("/send-subject-notification/:subjectId", ...authMiddleware.staffOnly
 });
 
 // -------------------- CREATE CLASS --------------------
-router.post("/", ...adminOnly, async (req, res) => {
+router.post("/", ...staffOnly, async (req, res) => {
   try {
     const statusCheck = await checkRequestingUserStatus(
       req.user?.id,
@@ -1317,10 +1331,11 @@ router.post("/", ...adminOnly, async (req, res) => {
       });
     }
 
-    const { title, subjectId, schedules, gradeId } = req.body;
+    const { title, subjectId, schedules } = req.body;
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
     const cleanSubjectId = extractIdString(subjectId);
 
-    if (!title || !isValidObjectId(cleanSubjectId)) {
+    if (!cleanTitle || !isValidObjectId(cleanSubjectId)) {
       return res.status(400).json({
         success: false,
         message: "Valid title and subjectId are required",
@@ -1348,7 +1363,7 @@ router.post("/", ...adminOnly, async (req, res) => {
       });
     }
 
-    const isSpecific = audience !== "grade";
+    const isSpecific = audience !== "general" && audience !== "grade";
     if (isSpecific && combinedTargetStudentIds.length === 0) {
       return res.status(400).json({
         success: false,
@@ -1376,23 +1391,44 @@ router.post("/", ...adminOnly, async (req, res) => {
     const activeSubjectTeachers = (subject.teachers || []).filter(
       (t) => !isDocDeleted(t),
     );
+
+    if (req.user?.userType === "teacher") {
+      const assignedIds = activeSubjectTeachers.map((t) => extractIdString(t._id));
+      if (!assignedIds.includes(extractIdString(req.user.id))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only schedule classes for subjects assigned to you",
+        });
+      }
+    }
+
     const resolvedTeachers = await resolveAssignedTeachers(req.body, {
       activeSubjectTeachers,
     });
+    if (
+      req.user?.userType === "teacher" &&
+      resolvedTeachers.teacherIds.length === 0
+    ) {
+      const selfId = extractIdString(req.user.id);
+      resolvedTeachers.teacherIds = [selfId];
+      resolvedTeachers.primaryTeacherId = selfId;
+    }
 
-    const cleanGradeId = extractIdString(gradeId);
     const finalStudentIds = isSpecific ? combinedTargetStudentIds : [];
 
     const newClass = await Class.create({
-      title,
+      title: cleanTitle,
       subjectId: cleanSubjectId,
       teacherId: resolvedTeachers.primaryTeacherId,
       teacherIds: resolvedTeachers.teacherIds,
       studentIds: finalStudentIds,
-      gradeId: isValidObjectId(cleanGradeId) ? cleanGradeId : undefined,
       audience,
       groupIds: audience === "groups" ? groupIds : [],
       schedules: schedules || [],
+    });
+
+    await Subject.findByIdAndUpdate(cleanSubjectId, {
+      $addToSet: { classes: newClass._id },
     });
 
     const populatePaths = [
@@ -1425,6 +1461,12 @@ router.post("/", ...adminOnly, async (req, res) => {
     });
   } catch (err) {
     console.error("❌ Failed to create class:", err);
+    if (err?.name === "ValidationError" || err?.name === "CastError") {
+      return res.status(400).json({
+        success: false,
+        message: err.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to create class",
@@ -1454,14 +1496,7 @@ const isTeacherAssignedToClass = (cls = {}, teacherId) => {
 
 const filterClassesForTeacher = async (classes = [], teacherId) => {
   if (!Array.isArray(classes) || classes.length === 0) return [];
-  const filtered = await Promise.all(
-    classes.map(async (cls) => {
-      if (!cls || !isTeacherAssignedToClass(cls, teacherId)) return null;
-      const hasStudents = await hasActiveStudentsInClass(cls);
-      return hasStudents ? cls : null;
-    }),
-  );
-  return filtered.filter(Boolean);
+  return classes.filter((cls) => cls && isTeacherAssignedToClass(cls, teacherId));
 };
 
 // -------------------- FETCH CLASSES BY USER --------------------
@@ -2009,7 +2044,7 @@ router.get("/:id", authMiddleware, async (req, res) => {
 });
 
 // -------------------- UPDATE CLASS --------------------
-router.put("/:id", ...adminOnly, async (req, res) => {
+router.put("/:id", ...staffOnly, async (req, res) => {
   const cleanClassId = extractIdString(req.params.id);
   if (!isValidObjectId(cleanClassId)) {
     return res.status(400).json({
@@ -2030,7 +2065,7 @@ router.put("/:id", ...adminOnly, async (req, res) => {
       });
     }
 
-    const { title, subjectId, schedules, gradeId } = req.body;
+    const { title, subjectId, schedules } = req.body;
 
     const existing = await Class.findById(cleanClassId);
     if (!existing) {
@@ -2038,6 +2073,20 @@ router.put("/:id", ...adminOnly, async (req, res) => {
         success: false,
         message: "Class not found",
       });
+    }
+
+    if (req.user?.userType === "teacher") {
+      const assignedToClass = isTeacherAssignedToClass(existing, req.user.id);
+      const subjectDoc = await Subject.findById(existing.subjectId).select("teachers").lean();
+      const assignedToSubject = (subjectDoc?.teachers || []).some(
+        (t) => extractIdString(t) === extractIdString(req.user.id),
+      );
+      if (!assignedToClass && !assignedToSubject) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only edit classes assigned to you",
+        });
+      }
     }
 
     const hasExplicitStudents =
@@ -2062,7 +2111,7 @@ router.put("/:id", ...adminOnly, async (req, res) => {
       groupIds,
       existing,
     );
-    const isSpecific = nextAudience !== "grade";
+    const isSpecific = nextAudience !== "general" && nextAudience !== "grade";
 
     if (isSpecific && combinedStudentIds.length === 0) {
       return res.status(400).json({
@@ -2072,18 +2121,16 @@ router.put("/:id", ...adminOnly, async (req, res) => {
     }
 
     const cleanSubjectId = extractIdString(subjectId);
-    const cleanGradeId = extractIdString(gradeId);
     const resolvedTeachers = await resolveAssignedTeachers(req.body, {
       existingClass: existing,
     });
 
     const updateFields = {
-      ...(title && { title }),
+      ...(title && { title: String(title).trim() }),
       ...(isValidObjectId(cleanSubjectId) && { subjectId: cleanSubjectId }),
       teacherId: resolvedTeachers.primaryTeacherId,
       teacherIds: resolvedTeachers.teacherIds,
       ...(schedules && { schedules }),
-      ...(isValidObjectId(cleanGradeId) && { gradeId: cleanGradeId }),
       audience: nextAudience,
       groupIds: nextAudience === "groups" ? groupIds : [],
       studentIds: isSpecific ? combinedStudentIds : [],
@@ -2117,6 +2164,12 @@ router.put("/:id", ...adminOnly, async (req, res) => {
     });
   } catch (err) {
     console.error("❌ Failed to update class:", err);
+    if (err?.name === "ValidationError" || err?.name === "CastError") {
+      return res.status(400).json({
+        success: false,
+        message: err.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to update class",
@@ -2126,7 +2179,7 @@ router.put("/:id", ...adminOnly, async (req, res) => {
 });
 
 // -------------------- DELETE CLASS --------------------
-router.delete("/:id", ...adminOnly, async (req, res) => {
+router.delete("/:id", ...staffOnly, async (req, res) => {
   const cleanClassId = extractIdString(req.params.id);
   if (!isValidObjectId(cleanClassId)) {
     return res.status(400).json({
@@ -2147,12 +2200,32 @@ router.delete("/:id", ...adminOnly, async (req, res) => {
       });
     }
 
-    const deletedClass = await Class.findByIdAndDelete(cleanClassId);
-
-    if (!deletedClass) {
+    const existing = await Class.findById(cleanClassId);
+    if (!existing) {
       return res.status(404).json({
         success: false,
         message: "Class not found",
+      });
+    }
+
+    if (req.user?.userType === "teacher") {
+      const assignedToClass = isTeacherAssignedToClass(existing, req.user.id);
+      const subjectDoc = await Subject.findById(existing.subjectId).select("teachers").lean();
+      const assignedToSubject = (subjectDoc?.teachers || []).some(
+        (t) => extractIdString(t) === extractIdString(req.user.id),
+      );
+      if (!assignedToClass && !assignedToSubject) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only delete classes assigned to you",
+        });
+      }
+    }
+
+    await Class.findByIdAndDelete(cleanClassId);
+    if (existing.subjectId) {
+      await Subject.findByIdAndUpdate(existing.subjectId, {
+        $pull: { classes: existing._id },
       });
     }
 

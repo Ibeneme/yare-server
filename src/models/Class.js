@@ -126,7 +126,7 @@ const ClassSchema = new Schema(
       type: String,
       required: [true, "Class title is required"],
       trim: true,
-      minlength: [3, "Class title must be at least 3 characters long"],
+      minlength: [1, "Class title is required"],
       maxlength: [100, "Class title cannot exceed 100 characters"],
     },
 
@@ -138,10 +138,10 @@ const ClassSchema = new Schema(
 
     gradeId: { type: Schema.Types.ObjectId, ref: "Grade", index: true },
 
-    // Who the class is for: the whole grade, named groups, or hand-picked students.
+    // Who the class is for: all students in the subject ("general" / legacy "grade"), named groups, or hand-picked students.
     audience: {
       type: String,
-      enum: ["grade", "groups", "students"],
+      enum: ["general", "grade", "groups", "students"],
       default: "students",
     },
     groupIds: [{ type: Schema.Types.ObjectId, ref: "StudentGroup" }],

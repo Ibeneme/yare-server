@@ -14,7 +14,7 @@ const POPULATE_WARD = [
   { path: "subjects", select: "name code" },
 ];
 
-/** Every subject chosen must belong to the ward's grade. */
+/** Validate grade (if given) and active subjects independently — grades are not linked to subjects. */
 const validateEnrollment = async (gradeId, subjectIds = []) => {
   if (gradeId) {
     if (
@@ -24,21 +24,19 @@ const validateEnrollment = async (gradeId, subjectIds = []) => {
       throw bad("Grade not found", 404);
     }
   }
-  if (subjectIds.length) {
+  const uniqueSubjectIds = [...new Set((subjectIds || []).map(String).filter(Boolean))];
+  if (uniqueSubjectIds.length) {
+    if (uniqueSubjectIds.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
+      throw bad("One or more subject IDs are invalid");
+    }
     const found = await Subject.find({
-      _id: { $in: subjectIds },
+      _id: { $in: uniqueSubjectIds },
       isActive: true,
     })
-      .select("gradeLevel")
+      .select("_id")
       .lean();
-    if (found.length !== subjectIds.length)
+    if (found.length !== uniqueSubjectIds.length)
       throw bad("One or more subjects do not exist");
-    if (
-      gradeId &&
-      found.some((s) => !s.gradeLevel.map(String).includes(String(gradeId)))
-    ) {
-      throw bad("Every subject must be offered in the ward's grade");
-    }
   }
 };
 
@@ -77,8 +75,13 @@ const addWard = async (req, res) => {
     email,
     password: rawPassword,
     gradeId,
-    subjectIds = [],
   } = body;
+  const rawSubjects = Array.isArray(body.subjectIds)
+    ? body.subjectIds
+    : Array.isArray(body.subjects)
+      ? body.subjects
+      : [];
+  const subjectIds = [...new Set(rawSubjects.map(String).filter(Boolean))];
   if (!firstName || !lastName || !email)
     throw bad("firstName, lastName and email are required");
   await validateEnrollment(gradeId, subjectIds);
@@ -149,10 +152,15 @@ const updateWard = async (req, res) => {
   }
 
   const ward = await ownWard(req);
-  const { firstName, lastName, gradeId, subjectIds } = body;
+  const { firstName, lastName, gradeId } = body;
+  const hasSubjectUpdate = body.subjectIds !== undefined || body.subjects !== undefined;
+  const rawSubjectIds = body.subjectIds !== undefined ? body.subjectIds : body.subjects;
+  const normalizedSubjectIds = hasSubjectUpdate
+    ? [...new Set((Array.isArray(rawSubjectIds) ? rawSubjectIds : []).map(String).filter(Boolean))]
+    : undefined;
 
   const nextGrade = gradeId !== undefined ? gradeId || null : ward.gradeId;
-  const nextSubjects = subjectIds !== undefined ? subjectIds : ward.subjects;
+  const nextSubjects = normalizedSubjectIds !== undefined ? normalizedSubjectIds : ward.subjects;
   await validateEnrollment(nextGrade, nextSubjects);
 
   if (
@@ -169,9 +177,9 @@ const updateWard = async (req, res) => {
       });
     ward.gradeId = nextGrade;
   }
-  if (subjectIds !== undefined) {
-    await syncSubjectChildren(ward._id, ward.subjects, subjectIds);
-    ward.subjects = subjectIds;
+  if (normalizedSubjectIds !== undefined) {
+    await syncSubjectChildren(ward._id, ward.subjects, normalizedSubjectIds);
+    ward.subjects = normalizedSubjectIds;
   }
   if (firstName) ward.firstName = firstName;
   if (lastName) ward.lastName = lastName;
@@ -200,11 +208,11 @@ const removeWard = async (req, res) => {
   res.json({ success: true, message: "Ward removed" });
 };
 
-/** Public catalogue a parent picks from: grades and the subjects each offers. */
+/** Public catalogue a parent picks from: independent grades and active subjects. */
 const catalogue = async (req, res) => {
   const [grades, subjects] = await Promise.all([
     Grade.find().select("title description").lean(),
-    Subject.find({ isActive: true }).select("name code gradeLevel").lean(),
+    Subject.find({ isActive: true }).select("name code description").lean(),
   ]);
   res.json({ success: true, data: { grades, subjects } });
 };

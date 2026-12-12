@@ -164,10 +164,12 @@ const finish = (role, xp, badges, stats) => ({
 
 // ───────────────────────────── Shared helpers ─────────────────────────────
 
-/** Classes a student belongs to: picked directly, through their grade, or through a group. */
+/** Classes a student belongs to: picked directly, through enrolled subjects, or through a group. */
 const classesForStudent = async (student) => {
   const or = [{ studentIds: student._id }];
-  if (student.gradeId) or.push({ audience: "grade", gradeId: student.gradeId });
+  if (Array.isArray(student.subjects) && student.subjects.length) {
+    or.push({ audience: { $in: ["general", "grade"] }, subjectId: { $in: student.subjects } });
+  }
   const StudentGroup = require("../models/StudentGroup");
   const groups = await StudentGroup.find({ studentIds: student._id }).select("_id").lean();
   if (groups.length) or.push({ audience: "groups", groupIds: { $in: groups.map((g) => g._id) } });
@@ -206,7 +208,7 @@ const attendanceFor = async (student, joins) => {
 // ───────────────────────────── Students ─────────────────────────────
 
 const studentRank = async (userId) => {
-  const student = await Student.findById(userId).select("gradeId createdAt").lean();
+  const student = await Student.findById(userId).select("gradeId subjects createdAt").lean();
   if (!student) return null;
   const events = await eventsFor(userId, ["active_day", "class_joined", "class_participated", "sandbox_run"]);
   const joins = events.filter((e) => e.kind === "class_joined");
@@ -301,7 +303,7 @@ const parentRank = async (userId) => {
   const LessonFee = mongoose.models.LessonFee || require("../models/LessonFee");
   const yearAgo = new Date(Date.now() - 365 * DAY);
   const [children, paystack, manual, events, fees] = await Promise.all([
-    Student.find({ parentId: oid(userId) }).select("gradeId createdAt").lean(),
+    Student.find({ parentId: oid(userId) }).select("gradeId subjects createdAt").lean(),
     Transaction.countDocuments({ parentId: oid(userId), status: "success" }),
     ManualPayment.countDocuments({ parentId: oid(userId), status: "approved" }),
     eventsFor(userId, ["active_day", "ward_checked", "renewal_missed", "renewal_early"]),
